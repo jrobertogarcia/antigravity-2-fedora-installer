@@ -312,6 +312,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
+    def test_extract_tarball_missing_tar_raises_updater_error(self) -> None:
+        archive = self.root / "dummy.tar.gz"
+        archive.write_bytes(b"")
+        with mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("tar")):
+            with self.assertRaises(cli.UpdaterError) as ctx:
+                cli.extract_tarball(archive, self.root / "extract")
+        self.assertIn("tar", str(ctx.exception))
+
     def test_ide_sha256_valid_and_mismatch_preserves_current(self) -> None:
         # Pre-existing v1 install
         v1 = self.paths.versions_dir("ide") / "2.8.0"
@@ -719,7 +727,22 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 urlopen=urlopen,
             )
 
-        # 3. Python SyntaxError
+        # 3. Non-UTF-8 SHA256SUMS
+        urlopen, _ = make_router(
+            {
+                api_url: (release_json, None),
+                sums_url: (b"\xff\xfe invalid utf-8", None),
+            }
+        )
+        with self.assertRaises(cli.UpdaterError):
+            cli.self_update(
+                target_script=target,
+                env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                urlopen=urlopen,
+            )
+        self.assertEqual(target.read_bytes(), original)
+
+        # 4. Python SyntaxError
         bad_py = b"def broken(:\n"
         bad_sha = hashlib.sha256(bad_py).hexdigest()
         urlopen, _ = make_router(

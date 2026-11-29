@@ -414,12 +414,15 @@ def download_and_verify(
 
 def extract_tarball(archive_path: Path, extract_dir: Path) -> Path:
     extract_dir.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["tar", "-xzf", str(archive_path), "-C", str(extract_dir)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["tar", "-xzf", str(archive_path), "-C", str(extract_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise UpdaterError("Required tool 'tar' not found in PATH") from exc
     if result.returncode != 0:
         stderr = result.stderr.strip() or f"tar exited with status {result.returncode}"
         raise UpdaterError(f"Failed to extract {archive_path.name}: {stderr}")
@@ -945,7 +948,11 @@ def self_update(
     sums_url, script_url = _resolve_self_update_assets(release)
 
     with _open_url(sums_url, urlopen=urlopen, timeout=30) as resp:
-        sums_text = resp.read().decode("utf-8")
+        raw_sums = resp.read()
+    try:
+        sums_text = raw_sums.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UpdaterError(f"Malformed UTF-8 in SHA256SUMS from {sums_url}: {exc}") from exc
 
     expected_sha = parse_sha256sums(sums_text, "antigravity-update")
     if not expected_sha:

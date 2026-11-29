@@ -806,7 +806,7 @@ def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[
         add_if_exists(paths.system_bin_dir / variant.binary_name)
 
         sys_desktop = paths.system_applications_dir / f"{variant.short_name}.desktop"
-        if _path_exists(sys_desktop) and not _file_contains_legacy_marker(sys_desktop):
+        if not _file_contains_legacy_marker(sys_desktop):
             add_if_exists(sys_desktop)
 
         add_if_exists(paths.system_applications_dir / f"{variant.short_name}-2.desktop")
@@ -935,11 +935,7 @@ def migrate_legacy_user_pixmap(
 
     target_icon = paths.icon_path(variant_key)
     needs_copy = not target_icon.is_file()
-    to_unlink: list[Path] = []
-    if variant_pixmap != shared_pixmap and _path_exists(variant_pixmap):
-        to_unlink.append(variant_pixmap)
-    if _path_exists(shared_pixmap) and not other_needs_shared:
-        to_unlink.append(shared_pixmap)
+    to_unlink = [p for p in existing if p != shared_pixmap or not other_needs_shared]
 
     if not needs_copy and not to_unlink:
         return False
@@ -964,16 +960,13 @@ def migrate_legacy_user_pixmap(
                 migrated = True
                 break
 
-    removed = False
     for pixmap in to_unlink:
         pixmap.unlink(missing_ok=True)
-        removed = True
 
-    if paths.pixmaps_dir.is_dir():
-        with contextlib.suppress(OSError):
-            paths.pixmaps_dir.rmdir()
+    with contextlib.suppress(OSError):
+        paths.pixmaps_dir.rmdir()
 
-    if migrated or removed:
+    if migrated or to_unlink:
         print(f"Migrated legacy user icon pixmaps for {variant.pretty_name}.", file=stream)
         return True
     return False
@@ -1460,7 +1453,7 @@ def _collect_uninstall_user_paths(
         user_candidates.append(paths.icon_path(key))
 
         desktop = paths.desktop_path(key)
-        if _path_exists(desktop) and not _file_contains_legacy_marker(desktop):
+        if not _file_contains_legacy_marker(desktop):
             user_candidates.append(desktop)
 
         user_candidates.append(paths.applications_dir / f"{variant.short_name}-2.desktop")
@@ -1536,12 +1529,10 @@ def uninstall_variants(
             print(f"Removed {path}.", file=stream)
 
     if not dry_run:
-        if paths.pixmaps_dir.is_dir():
-            with contextlib.suppress(OSError):
-                paths.pixmaps_dir.rmdir()
-        if paths.app_data_root.is_dir():
-            with contextlib.suppress(OSError):
-                paths.app_data_root.rmdir()
+        with contextlib.suppress(OSError):
+            paths.pixmaps_dir.rmdir()
+        with contextlib.suppress(OSError):
+            paths.app_data_root.rmdir()
         if removed_user_any:
             _refresh_desktop_caches(paths)
 

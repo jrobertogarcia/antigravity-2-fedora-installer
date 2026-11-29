@@ -74,6 +74,7 @@ class VariantSpec:
     wm_class: str
     comment: str
     rpm_name: str
+    legacy_dir_names: tuple[str, ...]
 
 
 VARIANTS: dict[str, VariantSpec] = {
@@ -85,6 +86,7 @@ VARIANTS: dict[str, VariantSpec] = {
         wm_class="Antigravity",
         comment="Experience liftoff",
         rpm_name="antigravity2",
+        legacy_dir_names=("antigravity-Linux", "Antigravity-Linux", "Antigravity-x64"),
     ),
     "ide": VariantSpec(
         short_name="antigravity-ide",
@@ -94,12 +96,8 @@ VARIANTS: dict[str, VariantSpec] = {
         wm_class="antigravity-ide",
         comment="Experience liftoff (IDE)",
         rpm_name="antigravity2-ide",
+        legacy_dir_names=("antigravity-ide-Linux",),
     ),
-}
-
-LEGACY_DIR_NAMES: dict[str, tuple[str, ...]] = {
-    "app": ("antigravity-Linux", "Antigravity-Linux", "Antigravity-x64"),
-    "ide": ("antigravity-ide-Linux",),
 }
 
 VARIANT_ALIASES: dict[str, str] = {"agent": "app"}
@@ -134,8 +132,12 @@ class Paths:
         state_home = Path(source.get("XDG_STATE_HOME") or (home / ".local" / "state"))
         return cls(home=home, xdg_data_home=data_home, xdg_state_home=state_home)
 
+    @property
+    def app_data_root(self) -> Path:
+        return self.xdg_data_home / "antigravity-2"
+
     def variant_root(self, variant_key: str) -> Path:
-        return self.xdg_data_home / "antigravity-2" / variant_key
+        return self.app_data_root / variant_key
 
     def versions_dir(self, variant_key: str) -> Path:
         return self.variant_root(variant_key) / "versions"
@@ -147,10 +149,10 @@ class Paths:
         return self.variant_root(variant_key) / "current"
 
     def legacy_user_dirs(self, variant_key: str) -> tuple[Path, ...]:
-        return tuple(self.xdg_data_home / name for name in LEGACY_DIR_NAMES[variant_key])
+        return tuple(self.xdg_data_home / name for name in VARIANTS[variant_key].legacy_dir_names)
 
     def legacy_opt_dirs(self, variant_key: str) -> tuple[Path, ...]:
-        return tuple(self.opt_dir / name for name in LEGACY_DIR_NAMES[variant_key])
+        return tuple(self.opt_dir / name for name in VARIANTS[variant_key].legacy_dir_names)
 
     def legacy_dir(self, variant_key: str) -> Path:
         return self.legacy_user_dirs(variant_key)[0]
@@ -1443,6 +1445,54 @@ def _cleanup_state_dir(paths: Paths) -> None:
         paths.state_dir.rmdir()
 
 
+def _collect_uninstall_user_paths(
+    targets: Sequence[str],
+    paths: Paths,
+    *,
+    include_shared_pixmap: bool,
+) -> list[Path]:
+    user_candidates: list[Path] = []
+    for key in targets:
+        variant = VARIANTS[key]
+        user_candidates.append(paths.variant_root(key))
+        user_candidates.extend(paths.legacy_user_dirs(key))
+        user_candidates.append(paths.bin_link(key))
+        user_candidates.append(paths.icon_path(key))
+
+        desktop = paths.desktop_path(key)
+        if _path_exists(desktop) and not _file_contains_legacy_marker(desktop):
+            user_candidates.append(desktop)
+
+        user_candidates.append(paths.applications_dir / f"{variant.short_name}-2.desktop")
+        if variant.icon_name != "antigravity":
+            user_candidates.append(paths.pixmaps_dir / f"{variant.icon_name}.png")
+
+    if include_shared_pixmap:
+        user_candidates.append(paths.pixmaps_dir / "antigravity.png")
+    return user_candidates
+
+
+def _resolve_uninstall_targets(
+    args: argparse.Namespace,
+    *,
+    is_tty: bool,
+    input_fn: Callable[[str], str],
+    out: Any,
+) -> list[str]:
+    if args.both:
+        return ["app", "ide"]
+    targets: list[str] = []
+    if args.app:
+        targets.append("app")
+    if args.ide:
+        targets.append("ide")
+    if targets:
+        return targets
+    if not is_tty:
+        raise UpdaterError("Specify --app/--agent, --ide, or --both in non-interactive mode")
+    return _prompt_uninstall_targets(input_fn, out)
+
+
 def uninstall_variants(
     variant_keys: Sequence[str],
     paths: Paths,
@@ -1469,25 +1519,10 @@ def uninstall_variants(
                 file=stream,
             )
 
-    user_candidates: list[Path] = []
-    for key in targets:
-        variant = VARIANTS[key]
-        user_candidates.append(paths.variant_root(key))
-        user_candidates.extend(paths.legacy_user_dirs(key))
-        user_candidates.append(paths.bin_link(key))
-        user_candidates.append(paths.icon_path(key))
-
-        desktop = paths.desktop_path(key)
-        if _path_exists(desktop) and not _file_contains_legacy_marker(desktop):
-            user_candidates.append(desktop)
-
-        user_candidates.append(paths.applications_dir / f"{variant.short_name}-2.desktop")
-        if variant.icon_name != "antigravity":
-            user_candidates.append(paths.pixmaps_dir / f"{variant.icon_name}.png")
-
     any_remaining = _has_any_installed_variant(paths, exclude=targets)
-    if not any_remaining:
-        user_candidates.append(paths.pixmaps_dir / "antigravity.png")
+    user_candidates = _collect_uninstall_user_paths(
+        targets, paths, include_shared_pixmap=not any_remaining
+    )
 
     removed_user_any = False
     for path in user_candidates:
@@ -1504,10 +1539,9 @@ def uninstall_variants(
         if paths.pixmaps_dir.is_dir():
             with contextlib.suppress(OSError):
                 paths.pixmaps_dir.rmdir()
-        ag2_root = paths.xdg_data_home / "antigravity-2"
-        if ag2_root.is_dir():
+        if paths.app_data_root.is_dir():
             with contextlib.suppress(OSError):
-                ag2_root.rmdir()
+                paths.app_data_root.rmdir()
         if removed_user_any:
             _refresh_desktop_caches(paths)
 
@@ -1712,20 +1746,7 @@ def main(
             return 0
 
         if args.command == "uninstall":
-            if args.both:
-                targets = ["app", "ide"]
-            else:
-                targets = []
-                if args.app:
-                    targets.append("app")
-                if args.ide:
-                    targets.append("ide")
-            if not targets:
-                if not tty:
-                    raise UpdaterError(
-                        "Specify --app/--agent, --ide, or --both in non-interactive mode"
-                    )
-                targets = _prompt_uninstall_targets(input_fn, stdout)
+            targets = _resolve_uninstall_targets(args, is_tty=tty, input_fn=input_fn, out=stdout)
 
             lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
             with lock_ctx:

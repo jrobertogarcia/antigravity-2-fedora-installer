@@ -142,16 +142,19 @@ class BaseUpdaterTestCase(unittest.TestCase):
         self.sys_pixmaps = self.root / "sys_pixmaps"
         self.sys_pixmaps.mkdir()
         self.ostree_booted = self.root / "ostree-booted"
+        self.nm_online = self.root / "nm-online"
         self.paths = cli.Paths(
             home=self.home,
             xdg_data_home=self.home / ".local" / "share",
             xdg_state_home=self.home / ".local" / "state",
+            xdg_config_home=self.home / ".config",
             proc_root=self.proc_root,
             system_applications_dir=self.sys_apps,
             opt_dir=self.opt_dir,
             system_bin_dir=self.sys_bin,
             system_pixmaps_dir=self.sys_pixmaps,
             ostree_booted_path=self.ostree_booted,
+            nm_online_path=self.nm_online,
         )
         self.ok_disk = lambda _p: DiskUsage(10**10, 10**9, 2 * 10**9)
         if self.isolate_rpm:

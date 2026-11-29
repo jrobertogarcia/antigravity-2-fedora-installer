@@ -1664,6 +1664,7 @@ def launch_update_in_terminal(
     mode: str,
     paths: Paths,
     *,
+    run_cmd: Callable[..., Any] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
     popen: Callable[..., Any] = subprocess.Popen,
 ) -> list[str]:
@@ -1673,17 +1674,31 @@ def launch_update_in_terminal(
         f"{update_cmd}; status=$?; echo; read -r -p 'Press Enter to close...'; exit $status"
     )
     cmd = build_terminal_command(["bash", "-c", shell_script], which=which)
+    # Run in its own transient unit so exiting notify-wait's cgroup doesn't kill the terminal.
+    if which("systemd-run") is not None:
+        try:
+            res = run_cmd(
+                ["systemd-run", "--user", "--collect", "--", *cmd],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                return cmd
+        except OSError:
+            pass
     popen(cmd, start_new_session=True)
     return cmd
 
 
-def _format_update_notification(updates: Mapping[str, str]) -> tuple[str, str, str, str]:
+def _format_update_notification(updates: Mapping[str, str]) -> tuple[str, str, str, str, str]:
     if len(updates) == 1:
         (key, ver), = updates.items()
         variant = VARIANTS[key]
         return (
             f"{variant.pretty_name} {ver} available",
             f"Click 'Update Now' to update {variant.pretty_name} to {ver}.",
+            f"Run 'antigravity-update update --mode {key}' to update {variant.pretty_name} to {ver}.",
             variant.icon_name,
             key,
         )
@@ -1691,6 +1706,7 @@ def _format_update_notification(updates: Mapping[str, str]) -> tuple[str, str, s
     return (
         "Antigravity updates available",
         f"Updates available: {', '.join(parts)}. Click 'Update Now' to update.",
+        f"Updates available: {', '.join(parts)}. Run 'antigravity-update update' to update.",
         VARIANTS["app"].icon_name,
         "all",
     )
@@ -1702,12 +1718,11 @@ def dispatch_update_notification(
     *,
     run_cmd: Callable[..., Any] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
-    out: Any = None,
 ) -> bool:
     if not updates or which("notify-send") is None:
         return False
 
-    summary, body, icon, mode = _format_update_notification(updates)
+    summary, body, fallback_body, icon, mode = _format_update_notification(updates)
 
     if which("systemd-run") is not None:
         if which("systemctl") is not None:
@@ -1745,7 +1760,7 @@ def dispatch_update_notification(
     # Fallback without --action/--wait so a Type=oneshot service never blocks.
     try:
         res = run_cmd(
-            ["notify-send", "-a", "Antigravity Updater", "-i", icon, summary, body],
+            ["notify-send", "-a", "Antigravity Updater", "-i", icon, summary, fallback_body],
             capture_output=True,
             text=True,
             check=False,
@@ -1789,7 +1804,7 @@ def cmd_notify_wait(
         return 0
 
     if result.returncode == 0 and (result.stdout or "").strip() == "update":
-        launch_update_in_terminal(mode, paths, which=which, popen=popen)
+        launch_update_in_terminal(mode, paths, run_cmd=run_cmd, which=which, popen=popen)
     return 0
 
 
@@ -1867,7 +1882,6 @@ def cmd_background_check(
                 paths,
                 run_cmd=run_cmd,
                 which=which,
-                out=stream,
             ):
                 last_notified.update(to_notify)
                 save_state(paths, state)
@@ -2293,7 +2307,13 @@ def main(
             )
 
         if args.command == "launch-update":
-            launch_update_in_terminal(args.mode, resolved_paths, which=which, popen=popen)
+            launch_update_in_terminal(
+                args.mode,
+                resolved_paths,
+                run_cmd=run_cmd,
+                which=which,
+                popen=popen,
+            )
             return 0
 
         if args.command == "timer":

@@ -546,6 +546,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertNotIn("-A", recorded[0])
         self.assertNotIn("--action", recorded[0])
         self.assertNotIn("--wait", recorded[0])
+        self.assertNotIn("Click 'Update Now'", recorded[0][-1])
+        self.assertIn("antigravity-update update", recorded[0][-1])
 
         # Fallback when systemd-run fails (non-zero) also falls back to notify-send
         self.paths.notify_state_path.unlink()
@@ -569,6 +571,21 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertEqual(rc_sr_fail, 0)
         self.assertEqual(recorded[-1][0], "notify-send")
         self.assertNotIn("-A", recorded[-1])
+        self.assertNotIn("Click 'Update Now'", recorded[-1][-1])
+        self.assertIn("antigravity-update update", recorded[-1][-1])
+
+        # Single-variant non-interactive fallback includes --mode <variant>
+        recorded.clear()
+        ok_single = cli.dispatch_update_notification(
+            {"app": "2.36.0"},
+            self.paths,
+            run_cmd=fake_run,
+            which=fake_which_no_sr,
+        )
+        self.assertTrue(ok_single)
+        self.assertEqual(recorded[0][0], "notify-send")
+        self.assertNotIn("Click 'Update Now'", recorded[0][-1])
+        self.assertIn("antigravity-update update --mode app", recorded[0][-1])
 
         # Missing notify-send degrades gracefully and does NOT mark notified
         self.paths.notify_state_path.unlink()
@@ -660,6 +677,73 @@ class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
         )
         self.assertEqual(rc_timeout, 0)
         self.assertEqual(spawned, [])
+
+    def test_launch_update_in_terminal_uses_transient_unit_and_falls_back_to_popen(self) -> None:
+        recorded_runs: list[list[str]] = []
+        spawned: list[tuple[list[str], dict]] = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((list(cmd), kwargs))
+            return mock.MagicMock()
+
+        which_both = lambda name: f"/usr/bin/{name}" if name in {"systemd-run", "alacritty"} else None
+
+        # Clicking "Update Now" launches terminal in its own transient systemd-run unit
+        def click_and_launch_run(cmd, **_kwargs):
+            recorded_runs.append(list(cmd))
+            if cmd[0] == "notify-send":
+                return _fake_completed(cmd, 0, stdout="update\n")
+            return _fake_completed(cmd, 0)
+
+        rc = cli.cmd_notify_wait(
+            "app",
+            "Update",
+            "Body",
+            "antigravity",
+            self.paths,
+            run_cmd=click_and_launch_run,
+            which=which_both,
+            popen=fake_popen,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(recorded_runs), 2)
+        self.assertEqual(
+            recorded_runs[1][:6],
+            ["systemd-run", "--user", "--collect", "--", "/usr/bin/alacritty", "-e"],
+        )
+
+        # Fallback to popen when systemd-run fails with non-zero exit
+        recorded_runs.clear()
+        spawned.clear()
+        rc_fail = cli.main(
+            ["launch-update", "--mode", "ide"],
+            paths=self.paths,
+            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1, stderr="bus error"),
+            which=which_both,
+            popen=fake_popen,
+        )
+        self.assertEqual(rc_fail, 0)
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][0][:2], ["/usr/bin/alacritty", "-e"])
+        self.assertTrue(spawned[0][1].get("start_new_session"))
+
+        # Fallback to popen when systemd-run raises OSError
+        spawned.clear()
+
+        def raise_oserror(_cmd, **_kw):
+            raise OSError("exec failed")
+
+        cli.launch_update_in_terminal(
+            "app",
+            self.paths,
+            run_cmd=raise_oserror,
+            which=which_both,
+            popen=fake_popen,
+        )
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][0][:2], ["/usr/bin/alacritty", "-e"])
+        self.assertTrue(spawned[0][1].get("start_new_session"))
 
     def test_terminal_fallback_order_and_missing_error(self) -> None:
         inner = ["bash", "-c", "echo hi"]

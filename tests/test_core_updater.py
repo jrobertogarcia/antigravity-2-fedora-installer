@@ -133,12 +133,23 @@ class BaseUpdaterTestCase(unittest.TestCase):
         self.proc_root.mkdir()
         self.sys_apps = self.root / "sys_apps"
         self.sys_apps.mkdir()
+        self.opt_dir = self.root / "opt"
+        self.opt_dir.mkdir()
+        self.sys_bin = self.root / "sys_bin"
+        self.sys_bin.mkdir()
+        self.sys_pixmaps = self.root / "sys_pixmaps"
+        self.sys_pixmaps.mkdir()
+        self.ostree_booted = self.root / "ostree-booted"
         self.paths = cli.Paths(
             home=self.home,
             xdg_data_home=self.home / ".local" / "share",
             xdg_state_home=self.home / ".local" / "state",
             proc_root=self.proc_root,
             system_applications_dir=self.sys_apps,
+            opt_dir=self.opt_dir,
+            system_bin_dir=self.sys_bin,
+            system_pixmaps_dir=self.sys_pixmaps,
+            ostree_booted_path=self.ostree_booted,
         )
         self.ok_disk = lambda _p: DiskUsage(10**10, 10**9, 2 * 10**9)
 

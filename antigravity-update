@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -753,6 +754,35 @@ def _handle_running_processes(
     return False
 
 
+def _swap_versioned_bundle(
+    variant_key: str,
+    version: str,
+    extracted_dir: Path,
+    paths: Paths,
+) -> None:
+    variant = VARIANTS[variant_key]
+    versions_dir = paths.versions_dir(variant_key)
+    versions_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = versions_dir / version
+    backup_dir: Path | None = None
+
+    if target_dir.exists():
+        backup_dir = versions_dir / f".{version}.bak-{secrets.token_hex(4)}"
+        os.rename(target_dir, backup_dir)
+
+    try:
+        os.rename(extracted_dir, target_dir)
+        atomic_symlink(Path("versions") / version, paths.current_link(variant_key))
+        atomic_symlink(
+            paths.current_link(variant_key) / variant.binary_name,
+            paths.bin_link(variant_key),
+        )
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            os.rename(backup_dir, target_dir)
+        raise
+
+
 def install_or_update_variant(
     variant_key: str,
     paths: Paths,
@@ -838,31 +868,10 @@ def install_or_update_variant(
         (extracted_dir / "version.txt").write_text(f"{release.version}\n", encoding="utf-8")
 
         icon_bytes = extract_icon(variant_key, extracted_dir)
-
-        versions_dir = paths.versions_dir(variant_key)
-        versions_dir.mkdir(parents=True, exist_ok=True)
-        target_dir = versions_dir / release.version
-        backup_dir: Path | None = None
-
-        if target_dir.exists():
-            backup_dir = versions_dir / f".{release.version}.bak-{secrets.token_hex(4)}"
-            os.rename(target_dir, backup_dir)
-
-        try:
-            os.rename(extracted_dir, target_dir)
-            atomic_symlink(Path("versions") / release.version, paths.current_link(variant_key))
-            atomic_symlink(
-                paths.current_link(variant_key) / variant.binary_name,
-                paths.bin_link(variant_key),
-            )
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                os.rename(backup_dir, target_dir)
-            raise
-
+        _swap_versioned_bundle(variant_key, release.version, extracted_dir, paths)
         install_icon(icon_bytes, paths.icon_path(variant_key))
         repositioned = write_desktop_integration(variant_key, paths)
-        _prune_old_versions(versions_dir, keep_name=release.version)
+        _prune_old_versions(paths.versions_dir(variant_key), keep_name=release.version)
     finally:
         shutil.rmtree(staging_run, ignore_errors=True)
 
@@ -894,6 +903,27 @@ def parse_sha256sums(content: str, filename: str) -> str | None:
         if name == filename and SHA256_RE.fullmatch(digest):
             return digest.lower()
     return None
+
+
+def _resolve_self_update_assets(release: Mapping[str, Any]) -> tuple[str, str]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise UpdaterError("GitHub release payload missing assets list")
+
+    asset_urls = {
+        asset["name"]: asset["browser_download_url"]
+        for asset in assets
+        if isinstance(asset, dict)
+        and isinstance(asset.get("name"), str)
+        and isinstance(asset.get("browser_download_url"), str)
+    }
+    sums_url = asset_urls.get("SHA256SUMS")
+    script_url = asset_urls.get("antigravity-update")
+    if not sums_url:
+        raise UpdaterError("Release is missing SHA256SUMS asset")
+    if not script_url:
+        raise UpdaterError("Release is missing antigravity-update asset")
+    return sums_url, script_url
 
 
 def self_update(
@@ -933,24 +963,7 @@ def self_update(
         print(f"[dry-run] Would update antigravity-update {VERSION} -> {latest_ver}.", file=stream)
         return 0
 
-    assets = release.get("assets")
-    if not isinstance(assets, list):
-        raise UpdaterError("GitHub release payload missing assets list")
-
-    asset_urls: dict[str, str] = {}
-    for asset in assets:
-        if isinstance(asset, dict):
-            name = asset.get("name")
-            dl_url = asset.get("browser_download_url")
-            if isinstance(name, str) and isinstance(dl_url, str):
-                asset_urls[name] = dl_url
-
-    sums_url = asset_urls.get("SHA256SUMS")
-    script_url = asset_urls.get("antigravity-update")
-    if not sums_url:
-        raise UpdaterError("Release is missing SHA256SUMS asset")
-    if not script_url:
-        raise UpdaterError("Release is missing antigravity-update asset")
+    sums_url, script_url = _resolve_self_update_assets(release)
 
     with _open_url(sums_url, urlopen=urlopen, timeout=30) as resp:
         sums_text = resp.read().decode("utf-8")
@@ -1128,10 +1141,15 @@ def main(
             )
 
         if args.command == "self-update":
-            if args.dry_run:
-                return self_update(dry_run=True, force=args.force, env=env_map, urlopen=urlopen, out=stdout)
-            with FileLock(resolved_paths.lock_path):
-                return self_update(dry_run=False, force=args.force, env=env_map, urlopen=urlopen, out=stdout)
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
+                return self_update(
+                    dry_run=args.dry_run,
+                    force=args.force,
+                    env=env_map,
+                    urlopen=urlopen,
+                    out=stdout,
+                )
 
         if args.command == "install":
             mode = args.mode
@@ -1140,29 +1158,13 @@ def main(
                     raise UpdaterError("--mode is required in non-interactive mode (app, ide, or agent)")
                 mode = _prompt_install_mode(input_fn, stdout)
             variant_key = normalize_variant(mode)
-            if args.dry_run:
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
                 return install_or_update_variant(
                     variant_key,
                     resolved_paths,
                     custom_url=args.url,
-                    dry_run=True,
-                    assume_yes=args.yes,
-                    force=args.force,
-                    defer_if_running=args.defer_if_running,
-                    machine=machine,
-                    urlopen=urlopen,
-                    disk_usage=disk_usage,
-                    env=env_map,
-                    is_tty=tty,
-                    input_fn=input_fn,
-                    out=stdout,
-                )
-            with FileLock(resolved_paths.lock_path):
-                return install_or_update_variant(
-                    variant_key,
-                    resolved_paths,
-                    custom_url=args.url,
-                    dry_run=False,
+                    dry_run=args.dry_run,
                     assume_yes=args.yes,
                     force=args.force,
                     defer_if_running=args.defer_if_running,
@@ -1186,31 +1188,13 @@ def main(
             else:
                 targets = [normalize_variant(args.mode)]
 
-            if args.dry_run:
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
                 for key in targets:
                     install_or_update_variant(
                         key,
                         resolved_paths,
-                        dry_run=True,
-                        assume_yes=args.yes,
-                        force=args.force,
-                        defer_if_running=args.defer_if_running,
-                        machine=machine,
-                        urlopen=urlopen,
-                        disk_usage=disk_usage,
-                        env=env_map,
-                        is_tty=tty,
-                        input_fn=input_fn,
-                        out=stdout,
-                    )
-                return 0
-
-            with FileLock(resolved_paths.lock_path):
-                for key in targets:
-                    install_or_update_variant(
-                        key,
-                        resolved_paths,
-                        dry_run=False,
+                        dry_run=args.dry_run,
                         assume_yes=args.yes,
                         force=args.force,
                         defer_if_running=args.defer_if_running,

@@ -911,6 +911,25 @@ def handle_legacy_system_cleanup(
     return True
 
 
+def _update_legacy_desktop_icon(variant_key: str, paths: Paths) -> bool:
+    variant = VARIANTS[variant_key]
+    if variant.icon_name == "antigravity":
+        return False
+    desktop_file = paths.desktop_path(variant_key)
+    if not desktop_file.is_file() or _file_contains_legacy_marker(desktop_file):
+        return False
+    try:
+        text = desktop_file.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    updated = re.sub(r"^Icon=antigravity$", f"Icon={variant.icon_name}", text, flags=re.MULTILINE)
+    if updated == text:
+        return False
+    atomic_write_bytes(desktop_file, updated.encode("utf-8"), mode=0o644)
+    os.utime(desktop_file, None)
+    return True
+
+
 def migrate_legacy_user_pixmap(
     variant_key: str,
     paths: Paths,
@@ -956,9 +975,12 @@ def migrate_legacy_user_pixmap(
                 continue
             if data.startswith(PNG_MAGIC):
                 atomic_write_bytes(target_icon, data, mode=0o644)
-                _refresh_desktop_caches(paths)
                 migrated = True
                 break
+
+    desktop_updated = target_icon.is_file() and _update_legacy_desktop_icon(variant_key, paths)
+    if migrated or desktop_updated:
+        _refresh_desktop_caches(paths)
 
     for pixmap in to_unlink:
         pixmap.unlink(missing_ok=True)
@@ -966,7 +988,7 @@ def migrate_legacy_user_pixmap(
     with contextlib.suppress(OSError):
         paths.pixmaps_dir.rmdir()
 
-    if migrated or to_unlink:
+    if migrated or desktop_updated or to_unlink:
         print(f"Migrated legacy user icon pixmaps for {variant.pretty_name}.", file=stream)
         return True
     return False

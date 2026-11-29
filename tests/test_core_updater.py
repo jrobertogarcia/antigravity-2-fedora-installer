@@ -124,6 +124,8 @@ def make_router(routes: dict[str, tuple[bytes, dict[str, str] | None]]):
 
 
 class BaseUpdaterTestCase(unittest.TestCase):
+    isolate_rpm = True
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -152,6 +154,10 @@ class BaseUpdaterTestCase(unittest.TestCase):
             ostree_booted_path=self.ostree_booted,
         )
         self.ok_disk = lambda _p: DiskUsage(10**10, 10**9, 2 * 10**9)
+        if self.isolate_rpm:
+            rpm_patch = mock.patch.object(cli, "detect_installed_rpm", return_value=None)
+            rpm_patch.start()
+            self.addCleanup(rpm_patch.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

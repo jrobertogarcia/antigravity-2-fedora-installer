@@ -24,6 +24,8 @@ def _fake_completed(cmd: list[str], returncode: int = 0, stdout: str = "", stder
 
 
 class BaseMigrationTestCase(BaseUpdaterTestCase):
+    isolate_rpm = False
+
     def _seed_variant(self, key: str, version: str = "2.36.0") -> None:
         variant = cli.VARIANTS[key]
         ver_dir = self.paths.versions_dir(key) / version
@@ -661,6 +663,72 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertTrue(migrated)
         self.assertFalse(shared_pixmap.exists())
         self.assertFalse(self.paths.pixmaps_dir.exists())
+
+    def test_up_to_date_legacy_user_ide_updates_desktop_icon_and_skips_v1_marker(self) -> None:
+        legacy_ide = self.paths.legacy_user_dirs("ide")[0]
+        legacy_ide.mkdir(parents=True)
+        (legacy_ide / "version.txt").write_text("2.9.0\n", encoding="utf-8")
+
+        self.paths.pixmaps_dir.mkdir(parents=True)
+        shared_pixmap = self.paths.pixmaps_dir / "antigravity.png"
+        shared_pixmap.write_bytes(FAKE_PNG)
+
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        ide_desktop = self.paths.desktop_path("ide")
+        ide_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Name=Antigravity IDE\n"
+            f"Exec={self.paths.bin_link('ide')} %F\n"
+            "Icon=antigravity\n"
+            "\n"
+            "[Desktop Action new-empty-window]\n"
+            "Name=New Empty Window\n"
+            "Icon=antigravity\n",
+            encoding="utf-8",
+        )
+
+        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "1"}).encode()
+        ide_api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        ide_api = json.dumps(
+            {
+                "sha256hash": "a" * 64,
+                "url": "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz",
+            }
+        ).encode()
+        urlopen, _ = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel, None),
+                ide_api_url: (ide_api, None),
+            }
+        )
+
+        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh:
+            rc = cli.install_or_update_variant(
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                out=io.StringIO(),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.paths.icon_path("ide").read_bytes(), FAKE_PNG)
+        self.assertFalse(shared_pixmap.exists())
+        updated_desktop = ide_desktop.read_text(encoding="utf-8")
+        self.assertNotIn("Icon=antigravity\n", updated_desktop)
+        self.assertEqual(updated_desktop.count("Icon=antigravity-ide\n"), 2)
+        mock_refresh.assert_called_once()
+
+        # v1.x legacy desktop with LEGACY_MARKER is never modified
+        ide_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Exec=/usr/share/antigravity/antigravity-ide\n"
+            "Icon=antigravity\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+        self.assertIn("Icon=antigravity\n", ide_desktop.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

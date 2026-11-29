@@ -15,7 +15,6 @@ from unittest import mock
 
 from test_core_updater import (
     BaseUpdaterTestCase,
-    FAKE_PNG,
     build_hub_tarball,
     build_ide_tarball,
     cli,

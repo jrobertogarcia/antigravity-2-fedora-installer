@@ -1498,8 +1498,6 @@ def save_state(paths: Paths, state: Mapping[str, Any]) -> None:
 
 
 def _clear_notified_variant(variant_key: str, paths: Paths) -> None:
-    if not paths.notify_state_path.is_file():
-        return
     state = load_state(paths)
     if variant_key in state["last_notified"]:
         state["last_notified"].pop(variant_key, None)
@@ -1714,12 +1712,7 @@ def dispatch_update_notification(
     if which("systemd-run") is not None:
         if which("systemctl") is not None:
             with contextlib.suppress(OSError):
-                run_cmd(
-                    ["systemctl", "--user", "stop", f"{NOTIFY_UNIT_NAME}.service"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                _run_systemctl_user(["stop", f"{NOTIFY_UNIT_NAME}.service"], run_cmd=run_cmd)
         try:
             res = run_cmd(
                 [
@@ -1953,15 +1946,14 @@ def cmd_timer(
 ) -> int:
     if action == "status":
         return timer_status(paths, run_cmd=run_cmd, out=out)
+    enabled = action == "enable"
     config = load_config(paths)
-    if action == "enable":
-        config["timer_enabled"] = True
-        save_config(paths, config)
-        install_timer(paths, run_cmd=run_cmd, out=out)
-        return 0
-    config["timer_enabled"] = False
+    config["timer_enabled"] = enabled
     save_config(paths, config)
-    uninstall_timer(paths, force_systemctl=True, run_cmd=run_cmd, out=out)
+    if enabled:
+        install_timer(paths, run_cmd=run_cmd, out=out)
+    else:
+        uninstall_timer(paths, force_systemctl=True, run_cmd=run_cmd, out=out)
     return 0
 
 

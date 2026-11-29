@@ -249,6 +249,10 @@ class Paths:
     def timer_unit_path(self) -> Path:
         return self.systemd_user_dir / "antigravity-update.timer"
 
+    @property
+    def timer_units_installed(self) -> bool:
+        return self.service_unit_path.is_file() and self.timer_unit_path.is_file()
+
 
 class FileLock:
     """Non-blocking exclusive advisory lock backed by fcntl.flock."""
@@ -1445,15 +1449,20 @@ def self_update(
     return 0
 
 
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def load_config(paths: Paths) -> dict[str, bool]:
     config = dict(DEFAULT_CONFIG)
-    if not paths.config_path.is_file():
-        return config
-    try:
-        raw = json.loads(paths.config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return config
-    if isinstance(raw, dict):
+    raw = _read_json_dict(paths.config_path)
+    if raw is not None:
         for key in DEFAULT_CONFIG:
             value = raw.get(key)
             if isinstance(value, bool):
@@ -1471,18 +1480,10 @@ def save_config(paths: Paths, config: Mapping[str, Any]) -> None:
 
 
 def load_state(paths: Paths) -> dict[str, dict[str, str]]:
-    empty: dict[str, dict[str, str]] = {"last_notified": {}}
-    if not paths.notify_state_path.is_file():
-        return empty
-    try:
-        raw = json.loads(paths.notify_state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return empty
-    if not isinstance(raw, dict):
-        return empty
-    last = raw.get("last_notified")
+    raw = _read_json_dict(paths.notify_state_path)
+    last = raw.get("last_notified") if raw is not None else None
     if not isinstance(last, dict):
-        return empty
+        return {"last_notified": {}}
     cleaned = {
         k: v
         for k, v in last.items()
@@ -1611,8 +1612,7 @@ def timer_status(
     out: Any = None,
 ) -> int:
     stream = sys.stdout if out is None else out
-    units_present = paths.service_unit_path.is_file() and paths.timer_unit_path.is_file()
-    unit_state = "installed" if units_present else "not installed"
+    unit_state = "installed" if paths.timer_units_installed else "not installed"
     print(f"Unit files: {unit_state} ({paths.systemd_user_dir})", file=stream)
 
     enabled_res = _run_systemctl_user(["is-enabled", "antigravity-update.timer"], run_cmd=run_cmd)
@@ -1679,6 +1679,25 @@ def launch_update_in_terminal(
     return cmd
 
 
+def _format_update_notification(updates: Mapping[str, str]) -> tuple[str, str, str, str]:
+    if len(updates) == 1:
+        (key, ver), = updates.items()
+        variant = VARIANTS[key]
+        return (
+            f"{variant.pretty_name} {ver} available",
+            f"Click 'Update Now' to update {variant.pretty_name} to {ver}.",
+            variant.icon_name,
+            key,
+        )
+    parts = [f"{VARIANTS[k].pretty_name} {v}" for k, v in updates.items()]
+    return (
+        "Antigravity updates available",
+        f"Updates available: {', '.join(parts)}. Click 'Update Now' to update.",
+        VARIANTS["app"].icon_name,
+        "all",
+    )
+
+
 def dispatch_update_notification(
     updates: Mapping[str, str],
     paths: Paths,
@@ -1690,19 +1709,7 @@ def dispatch_update_notification(
     if not updates or which("notify-send") is None:
         return False
 
-    if len(updates) == 1:
-        (key, ver), = updates.items()
-        variant = VARIANTS[key]
-        summary = f"{variant.pretty_name} {ver} available"
-        body = f"Click 'Update Now' to update {variant.pretty_name} to {ver}."
-        icon = variant.icon_name
-        mode = key
-    else:
-        summary = "Antigravity updates available"
-        parts = [f"{VARIANTS[k].pretty_name} {v}" for k, v in updates.items()]
-        body = f"Updates available: {', '.join(parts)}. Click 'Update Now' to update."
-        icon = VARIANTS["app"].icon_name
-        mode = "all"
+    summary, body, icon, mode = _format_update_notification(updates)
 
     if which("systemd-run") is not None:
         if which("systemctl") is not None:
@@ -1931,10 +1938,49 @@ def cmd_status(paths: Paths, *, out: Any = None) -> int:
             print(f"{variant.pretty_name} ({key}): not installed (running PIDs: {pid_text})", file=stream)
     config = load_config(paths)
     auto_state = "enabled" if config["auto_update"] else "disabled"
-    timer_present = paths.service_unit_path.is_file() and paths.timer_unit_path.is_file()
-    timer_state = "installed" if timer_present else "not installed"
+    timer_state = "installed" if paths.timer_units_installed else "not installed"
     print(f"Auto-update: {auto_state}", file=stream)
     print(f"Background timer: {timer_state}", file=stream)
+    return 0
+
+
+def cmd_timer(
+    action: str,
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    out: Any = None,
+) -> int:
+    if action == "status":
+        return timer_status(paths, run_cmd=run_cmd, out=out)
+    config = load_config(paths)
+    if action == "enable":
+        config["timer_enabled"] = True
+        save_config(paths, config)
+        install_timer(paths, run_cmd=run_cmd, out=out)
+        return 0
+    config["timer_enabled"] = False
+    save_config(paths, config)
+    uninstall_timer(paths, force_systemctl=True, run_cmd=run_cmd, out=out)
+    return 0
+
+
+def cmd_config(
+    paths: Paths,
+    *,
+    auto_update: str | None = None,
+    show: bool = False,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    config = load_config(paths)
+    if auto_update is not None:
+        config["auto_update"] = auto_update == "on"
+        save_config(paths, config)
+        state_word = "enabled" if config["auto_update"] else "disabled"
+        print(f"Auto-update {state_word}.", file=stream)
+    if show or auto_update is None:
+        print(json.dumps(config, indent=2), file=stream)
     return 0
 
 
@@ -2259,29 +2305,15 @@ def main(
             return 0
 
         if args.command == "timer":
-            if args.action == "status":
-                return timer_status(resolved_paths, run_cmd=run_cmd, out=stdout)
-            config = load_config(resolved_paths)
-            if args.action == "enable":
-                config["timer_enabled"] = True
-                save_config(resolved_paths, config)
-                install_timer(resolved_paths, run_cmd=run_cmd, out=stdout)
-                return 0
-            config["timer_enabled"] = False
-            save_config(resolved_paths, config)
-            uninstall_timer(resolved_paths, force_systemctl=True, run_cmd=run_cmd, out=stdout)
-            return 0
+            return cmd_timer(args.action, resolved_paths, run_cmd=run_cmd, out=stdout)
 
         if args.command == "config":
-            config = load_config(resolved_paths)
-            if args.auto_update is not None:
-                config["auto_update"] = args.auto_update == "on"
-                save_config(resolved_paths, config)
-                state_word = "enabled" if config["auto_update"] else "disabled"
-                print(f"Auto-update {state_word}.", file=stdout)
-            if args.show or args.auto_update is None:
-                print(json.dumps(config, indent=2), file=stdout)
-            return 0
+            return cmd_config(
+                resolved_paths,
+                auto_update=args.auto_update,
+                show=args.show,
+                out=stdout,
+            )
 
         if args.command == "self-update":
             lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)

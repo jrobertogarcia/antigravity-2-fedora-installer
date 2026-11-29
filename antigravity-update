@@ -66,7 +66,6 @@ class LockError(UpdaterError):
 
 @dataclass(frozen=True)
 class VariantSpec:
-    key: str
     short_name: str
     pretty_name: str
     binary_name: str
@@ -77,7 +76,6 @@ class VariantSpec:
 
 VARIANTS: dict[str, VariantSpec] = {
     "app": VariantSpec(
-        key="app",
         short_name="antigravity",
         pretty_name="Antigravity 2.0",
         binary_name="antigravity",
@@ -86,7 +84,6 @@ VARIANTS: dict[str, VariantSpec] = {
         comment="Experience liftoff",
     ),
     "ide": VariantSpec(
-        key="ide",
         short_name="antigravity-ide",
         pretty_name="Antigravity IDE",
         binary_name="antigravity-ide",
@@ -234,14 +231,6 @@ def quote_url_path(url: str) -> str:
     )
 
 
-def _make_request(url: str, accept: str | None = None) -> urllib.request.Request:
-    require_https(url)
-    headers = {"User-Agent": f"antigravity-update/{VERSION}"}
-    if accept:
-        headers["Accept"] = accept
-    return urllib.request.Request(url, headers=headers)
-
-
 def _open_url(
     url: str,
     *,
@@ -249,7 +238,11 @@ def _open_url(
     timeout: int = 30,
     accept: str | None = None,
 ) -> Any:
-    req = _make_request(url, accept=accept)
+    require_https(url)
+    headers = {"User-Agent": f"antigravity-update/{VERSION}"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
     context = ssl.create_default_context()
     try:
         return urlopen(req, timeout=timeout, context=context)
@@ -381,7 +374,6 @@ def download_and_verify(
     require_content_length: bool = True,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
-    require_https(url)
     expected_length: int | None = None
     hasher = hashlib.sha256()
     bytes_written = 0
@@ -533,8 +525,7 @@ def atomic_write_bytes(dest_path: Path, data: bytes, mode: int = 0o644) -> None:
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, dest_path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -545,15 +536,8 @@ def atomic_symlink(target: Path | str, link_path: Path) -> None:
         os.symlink(str(target), tmp_link)
         os.replace(tmp_link, link_path)
     except Exception:
-        if tmp_link.is_symlink() or tmp_link.exists():
-            tmp_link.unlink(missing_ok=True)
+        tmp_link.unlink(missing_ok=True)
         raise
-
-
-def install_icon(icon_bytes: bytes, dest_path: Path) -> None:
-    if not icon_bytes.startswith(PNG_MAGIC):
-        raise UpdaterError("Refusing to install non-PNG icon payload")
-    atomic_write_bytes(dest_path, icon_bytes, mode=0o644)
 
 
 def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
@@ -583,11 +567,10 @@ def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
             continue
         try:
             exe_target = os.readlink(entry / "exe")
-        except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+        except OSError:
             continue
 
-        if exe_target.endswith(" (deleted)"):
-            exe_target = exe_target[: -len(" (deleted)")]
+        exe_target = exe_target.removesuffix(" (deleted)")
 
         if any(exe_target == root or exe_target.startswith(prefix) for root, prefix in zip(roots, prefixes)):
             matched.append(int(entry.name))
@@ -633,9 +616,7 @@ def preserve_legacy_desktop(variant_key: str, paths: Paths) -> bool:
             shutil.copy2(system_desktop, local_legacy)
             repositioned = True
 
-    stale_desktop = paths.applications_dir / f"{short}-2.desktop"
-    if stale_desktop.exists() or stale_desktop.is_symlink():
-        stale_desktop.unlink(missing_ok=True)
+    (paths.applications_dir / f"{short}-2.desktop").unlink(missing_ok=True)
 
     return repositioned
 
@@ -869,7 +850,7 @@ def install_or_update_variant(
 
         icon_bytes = extract_icon(variant_key, extracted_dir)
         _swap_versioned_bundle(variant_key, release.version, extracted_dir, paths)
-        install_icon(icon_bytes, paths.icon_path(variant_key))
+        atomic_write_bytes(paths.icon_path(variant_key), icon_bytes, mode=0o644)
         repositioned = write_desktop_integration(variant_key, paths)
         _prune_old_versions(paths.versions_dir(variant_key), keep_name=release.version)
     finally:
@@ -897,9 +878,7 @@ def parse_sha256sums(content: str, filename: str) -> str | None:
         parts = stripped.split(None, 1)
         if len(parts) != 2:
             continue
-        digest, name = parts[0], parts[1].lstrip("*").strip()
-        if name.startswith("./"):
-            name = name[2:]
+        digest, name = parts[0], parts[1].lstrip("*").strip().removeprefix("./")
         if name == filename and SHA256_RE.fullmatch(digest):
             return digest.lower()
     return None
@@ -993,8 +972,7 @@ def self_update(
         os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, script_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
 
     print(f"Updated antigravity-update {VERSION} -> {latest_ver}.", file=stream)
     return 0

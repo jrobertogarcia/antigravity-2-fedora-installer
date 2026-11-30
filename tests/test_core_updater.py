@@ -450,7 +450,6 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             orig_req, None, 302, "Found", headers, "https://cdn.example.com/file"
         )
         self.assertIsInstance(https_req, urllib.request.Request)
-        assert https_req is not None
         self.assertEqual(https_req.full_url, "https://cdn.example.com/file")
 
         def fake_https_open(_self, _req):
@@ -1050,7 +1049,6 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
                 dl_url: (tarball, {"Content-Length": str(len(tarball))}),
             }
         )
-        out_upgrade = io.StringIO()
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc_upgrade = cli.main(
                 ["update", "--mode", "all"],
@@ -1059,7 +1057,7 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
                 is_tty=False,
-                out=out_upgrade,
+                out=io.StringIO(),
             )
         self.assertEqual(rc_upgrade, 0)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")

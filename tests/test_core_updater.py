@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import struct
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ _loader = importlib.machinery.SourceFileLoader("antigravity_update", str(SCRIPT_
 _spec = importlib.util.spec_from_loader("antigravity_update", _loader)
 assert _spec is not None
 cli = importlib.util.module_from_spec(_spec)
+sys.modules["antigravity_update"] = cli
 _loader.exec_module(cli)
 
 FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDRfake-png-payload"

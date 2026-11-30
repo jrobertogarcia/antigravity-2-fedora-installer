@@ -32,6 +32,7 @@ _loader = importlib.machinery.SourceFileLoader("update_checker", str(UPDATE_CHEC
 _spec = importlib.util.spec_from_loader("update_checker", _loader)
 assert _spec is not None
 update_checker = importlib.util.module_from_spec(_spec)
+sys.modules["update_checker"] = update_checker
 _loader.exec_module(update_checker)
 
 

@@ -50,9 +50,6 @@ class FakeHTTPResponse:
         self.status = status
         self.headers = {} if headers is None else dict(headers)
 
-    def getcode(self) -> int:
-        return self.status
-
     def read(self, size: int = -1) -> bytes:
         return self._buf.read(size)
 

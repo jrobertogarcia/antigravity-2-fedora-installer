@@ -19,28 +19,15 @@ CLI_PATH = REPO_ROOT / "antigravity-update"
 SUPPORTED_VARIANTS = ("app", "ide")
 
 
-def load_cli_module(cli_path: Path = CLI_PATH) -> Any:
+def load_cli_module() -> Any:
     module_name = "antigravity_update_cli"
-    loader = importlib.machinery.SourceFileLoader(module_name, str(cli_path))
+    loader = importlib.machinery.SourceFileLoader(module_name, str(CLI_PATH))
     spec = importlib.util.spec_from_loader(module_name, loader)
-    if spec is None:
-        raise RuntimeError(f"Unable to load CLI module from {cli_path}")
+    assert spec is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     loader.exec_module(module)
     return module
-
-
-def _response_status(resp: Any) -> int | None:
-    status = getattr(resp, "status", None)
-    if isinstance(status, int):
-        return status
-    getcode = getattr(resp, "getcode", None)
-    if callable(getcode):
-        code = getcode()
-        if isinstance(code, int):
-            return code
-    return None
 
 
 def probe_url_reachable(
@@ -63,7 +50,7 @@ def probe_url_reachable(
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
             with urlopen(req, timeout=timeout, context=context) as resp:
-                status = _response_status(resp)
+                status = getattr(resp, "status", None)
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
@@ -109,7 +96,7 @@ def smoke_test_variant(
         digest = cli.download_and_verify(
             info_x64.url,
             archive_path,
-            expected_sha256=info_x64.sha256 if variant == "ide" else None,
+            expected_sha256=info_x64.sha256,
             require_content_length=(variant == "app"),
             urlopen=urlopen,
         )
@@ -122,7 +109,13 @@ def smoke_test_variant(
     )
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    out: TextIO | None = None,
+    cli: Any | None = None,
+) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only smoke test for Antigravity upstream endpoints and archives."
     )
@@ -137,17 +130,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Only verify JSON resolution and tarball URL reachability without downloading archives",
     )
-    return parser.parse_args(argv)
-
-
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    urlopen: Callable[..., Any] = urllib.request.urlopen,
-    out: TextIO | None = None,
-    cli: Any | None = None,
-) -> int:
-    args = parse_args(argv)
+    args = parser.parse_args(argv)
     stream = out if out is not None else sys.stdout
     cli_mod = cli if cli is not None else load_cli_module()
 

@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+"""User-space installer and updater for Antigravity 2 (Hub) and Antigravity IDE."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import contextlib
+import errno
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+VERSION = "0.1.0"
+DEFAULT_REPO = "jrobertogarcia/antigravity-2-fedora-installer"
+
+WAYLAND_FLAGS = (
+    "--ozone-platform-hint=wayland "
+    "--enable-features=WaylandWindowDecorations,CanvasOopRasterization "
+    "--enable-gpu-rasterization "
+    "--enable-zero-copy"
+)
+
+VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+EXEC_ID_RE = re.compile(r"\d+")
+SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+MIN_FREE_BYTES = 500 * 1024 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
+LEGACY_MARKER = "/usr/share/antigravity"
+
+HUB_RELEASES_URL = "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
+HUB_DOWNLOAD_BASE = "https://storage.googleapis.com/antigravity-public/antigravity-hub"
+IDE_RELEASES_URL = "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases"
+IDE_UPDATE_API_TMPL = (
+    "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app"
+    "/api/update/{api_arch}/stable/latest"
+)
+
+
+class UpdaterError(Exception):
+    """Expected operational error surfaced cleanly to the CLI user."""
+
+
+class LockError(UpdaterError):
+    """Raised when another antigravity-update instance holds the lock."""
+
+
+@dataclass(frozen=True)
+class VariantSpec:
+    short_name: str
+    pretty_name: str
+    binary_name: str
+    icon_name: str
+    wm_class: str
+    comment: str
+
+
+VARIANTS: dict[str, VariantSpec] = {
+    "app": VariantSpec(
+        short_name="antigravity",
+        pretty_name="Antigravity 2.0",
+        binary_name="antigravity",
+        icon_name="antigravity",
+        wm_class="Antigravity",
+        comment="Experience liftoff",
+    ),
+    "ide": VariantSpec(
+        short_name="antigravity-ide",
+        pretty_name="Antigravity IDE",
+        binary_name="antigravity-ide",
+        icon_name="antigravity-ide",
+        wm_class="antigravity-ide",
+        comment="Experience liftoff (IDE)",
+    ),
+}
+
+VARIANT_ALIASES: dict[str, str] = {"agent": "app"}
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    variant: str
+    version: str
+    url: str
+    sha256: str | None = None
+    execution_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Paths:
+    home: Path
+    xdg_data_home: Path
+    xdg_state_home: Path
+    proc_root: Path = Path("/proc")
+    system_applications_dir: Path = Path("/usr/share/applications")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Paths:
+        source = os.environ if env is None else env
+        home = Path(source.get("HOME") or str(Path.home()))
+        data_home = Path(source.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+        state_home = Path(source.get("XDG_STATE_HOME") or (home / ".local" / "state"))
+        return cls(home=home, xdg_data_home=data_home, xdg_state_home=state_home)
+
+    def variant_root(self, variant_key: str) -> Path:
+        return self.xdg_data_home / "antigravity-2" / variant_key
+
+    def versions_dir(self, variant_key: str) -> Path:
+        return self.variant_root(variant_key) / "versions"
+
+    def staging_dir(self, variant_key: str) -> Path:
+        return self.variant_root(variant_key) / "staging"
+
+    def current_link(self, variant_key: str) -> Path:
+        return self.variant_root(variant_key) / "current"
+
+    def legacy_dir(self, variant_key: str) -> Path:
+        return self.xdg_data_home / f"{VARIANTS[variant_key].short_name}-Linux"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.home / ".local" / "bin"
+
+    def bin_link(self, variant_key: str) -> Path:
+        return self.bin_dir / VARIANTS[variant_key].binary_name
+
+    @property
+    def icons_dir(self) -> Path:
+        return self.xdg_data_home / "icons" / "hicolor" / "512x512" / "apps"
+
+    def icon_path(self, variant_key: str) -> Path:
+        return self.icons_dir / f"{VARIANTS[variant_key].icon_name}.png"
+
+    @property
+    def applications_dir(self) -> Path:
+        return self.xdg_data_home / "applications"
+
+    def desktop_path(self, variant_key: str) -> Path:
+        return self.applications_dir / f"{VARIANTS[variant_key].short_name}.desktop"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.xdg_state_home / "antigravity-update" / "update.lock"
+
+
+class FileLock:
+    """Non-blocking exclusive advisory lock backed by fcntl.flock."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = None
+
+    def __enter__(self) -> FileLock:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise LockError(
+                    f"Another antigravity-update process holds {self.lock_path}"
+                ) from exc
+            raise UpdaterError(f"Failed to acquire lock {self.lock_path}: {exc}") from exc
+        self._fd = fd
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def normalize_variant(mode: str) -> str:
+    canonical = VARIANT_ALIASES.get(mode, mode)
+    if canonical not in VARIANTS:
+        raise UpdaterError(f"Unknown variant: {mode}")
+    return canonical
+
+
+def resolve_arch(machine: str | None = None) -> tuple[str, str]:
+    arch = platform.machine() if machine is None else machine
+    if arch == "x86_64":
+        return ("linux-x64", "linux-x64")
+    if arch == "aarch64":
+        return ("linux-arm64", "linux-arm")
+    raise UpdaterError(f"Unsupported CPU architecture: {arch} (supported: x86_64, aarch64)")
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    cleaned = version.strip().lstrip("v")
+    if not VERSION_RE.fullmatch(cleaned):
+        raise UpdaterError(f"Invalid version string: {version!r}")
+    return tuple(int(part) for part in cleaned.split("."))
+
+
+def require_https(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.netloc:
+        raise UpdaterError(f"Refusing non-HTTPS URL: {url}")
+    return url
+
+
+def quote_url_path(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    encoded_path = urllib.parse.quote(parts.path, safe="/%")
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, encoded_path, parts.query, parts.fragment)
+    )
+
+
+def _open_url(
+    url: str,
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    timeout: int = 30,
+    accept: str | None = None,
+) -> Any:
+    require_https(url)
+    headers = {"User-Agent": f"antigravity-update/{VERSION}"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    context = ssl.create_default_context()
+    try:
+        return urlopen(req, timeout=timeout, context=context)
+    except urllib.error.HTTPError as exc:
+        raise UpdaterError(f"HTTP {exc.code} fetching {url}") from exc
+    except urllib.error.URLError as exc:
+        raise UpdaterError(f"Network error fetching {url}: {exc.reason}") from exc
+    except OSError as exc:
+        raise UpdaterError(f"Network error fetching {url}: {exc}") from exc
+
+
+def http_get_json(
+    url: str,
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    timeout: int = 30,
+) -> Any:
+    with _open_url(url, urlopen=urlopen, timeout=timeout, accept="application/json") as resp:
+        raw = resp.read()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpdaterError(f"Malformed JSON response from {url}: {exc}") from exc
+
+
+def _extract_release_record(payload: Any, source_url: str) -> tuple[str, str]:
+    entry: Any
+    if isinstance(payload, dict):
+        entry = payload
+    elif isinstance(payload, list):
+        dict_entries = [item for item in payload if isinstance(item, dict)]
+        if not dict_entries:
+            raise UpdaterError(f"Empty or invalid releases list from {source_url}")
+        valid_entries = [
+            item
+            for item in dict_entries
+            if isinstance(item.get("version"), str)
+            and VERSION_RE.fullmatch(item["version"].strip())
+        ]
+        if not valid_entries:
+            raise UpdaterError(f"No valid version found in releases payload from {source_url}")
+        entry = max(valid_entries, key=lambda item: version_key(item["version"]))
+    else:
+        raise UpdaterError(f"Unexpected releases payload type from {source_url}")
+
+    raw_version = entry.get("version")
+    raw_exec_id = entry.get("execution_id")
+    if not isinstance(raw_version, str) or not VERSION_RE.fullmatch(raw_version.strip()):
+        raise UpdaterError(f"Invalid version in {source_url}: {raw_version!r}")
+    exec_id_str = str(raw_exec_id).strip() if raw_exec_id is not None else ""
+    if not EXEC_ID_RE.fullmatch(exec_id_str):
+        raise UpdaterError(f"Invalid execution_id in {source_url}: {raw_exec_id!r}")
+    return raw_version.strip(), exec_id_str
+
+
+def resolve_upstream(
+    variant_key: str,
+    *,
+    machine: str | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> ReleaseInfo:
+    api_arch, tar_arch = resolve_arch(machine)
+    if variant_key == "app":
+        payload = http_get_json(HUB_RELEASES_URL, urlopen=urlopen)
+        ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL)
+        url = f"{HUB_DOWNLOAD_BASE}/{ver}-{exec_id}/{tar_arch}/Antigravity.tar.gz"
+        return ReleaseInfo(variant="app", version=ver, url=url, sha256=None, execution_id=exec_id)
+
+    if variant_key == "ide":
+        releases_payload = http_get_json(IDE_RELEASES_URL, urlopen=urlopen)
+        ver, exec_id = _extract_release_record(releases_payload, IDE_RELEASES_URL)
+
+        update_url = IDE_UPDATE_API_TMPL.format(api_arch=api_arch)
+        update_payload = http_get_json(update_url, urlopen=urlopen)
+        if not isinstance(update_payload, dict):
+            raise UpdaterError(f"Unexpected update API payload from {update_url}")
+
+        raw_sha = update_payload.get("sha256hash")
+        raw_download_url = update_payload.get("url")
+        if not isinstance(raw_sha, str) or not SHA256_RE.fullmatch(raw_sha.strip()):
+            raise UpdaterError(f"Missing or invalid sha256hash from {update_url}")
+        if not isinstance(raw_download_url, str) or not raw_download_url.strip():
+            raise UpdaterError(f"Missing download url from {update_url}")
+
+        quoted_url = quote_url_path(raw_download_url.strip())
+        require_https(quoted_url)
+        return ReleaseInfo(
+            variant="ide",
+            version=ver,
+            url=quoted_url,
+            sha256=raw_sha.strip().lower(),
+            execution_id=exec_id,
+        )
+
+    raise UpdaterError(f"Unsupported variant: {variant_key}")
+
+
+def resolve_custom_url(variant_key: str, url: str) -> ReleaseInfo:
+    quoted = quote_url_path(url.strip())
+    require_https(quoted)
+    match = VERSION_RE.search(quoted)
+    ver = match.group(0) if match else "custom"
+    return ReleaseInfo(variant=variant_key, version=ver, url=quoted, sha256=None)
+
+
+def check_disk_space(
+    target_dir: Path,
+    *,
+    min_bytes: int = MIN_FREE_BYTES,
+    disk_usage: Callable[[Path], Any] = shutil.disk_usage,
+) -> None:
+    check_path = target_dir
+    while not check_path.exists() and check_path.parent != check_path:
+        check_path = check_path.parent
+    usage = disk_usage(check_path)
+    if usage.free < min_bytes:
+        avail_mb = usage.free // (1024 * 1024)
+        req_mb = min_bytes // (1024 * 1024)
+        raise UpdaterError(
+            f"Insufficient disk space at {check_path}: {avail_mb} MB free, {req_mb} MB required"
+        )
+
+
+def download_and_verify(
+    url: str,
+    dest_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    require_content_length: bool = True,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> str:
+    expected_length: int | None = None
+    hasher = hashlib.sha256()
+    bytes_written = 0
+
+    with _open_url(url, urlopen=urlopen, timeout=120) as resp:
+        raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+        if raw_cl is not None:
+            try:
+                expected_length = int(raw_cl)
+            except ValueError as exc:
+                raise UpdaterError(f"Invalid Content-Length header ({raw_cl!r}) from {url}") from exc
+            if expected_length <= 0:
+                raise UpdaterError(f"Invalid Content-Length header ({expected_length}) from {url}")
+        elif require_content_length:
+            raise UpdaterError(f"Missing Content-Length header from {url}")
+
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = resp.read(DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                out.write(chunk)
+                hasher.update(chunk)
+                bytes_written += len(chunk)
+
+    if expected_length is not None and bytes_written != expected_length:
+        raise UpdaterError(
+            f"Truncated download from {url}: got {bytes_written} bytes, expected {expected_length}"
+        )
+
+    digest = hasher.hexdigest()
+    if expected_sha256 is not None and not hmac.compare_digest(digest, expected_sha256.lower()):
+        raise UpdaterError(
+            f"SHA-256 mismatch for {url}: expected {expected_sha256.lower()}, got {digest}"
+        )
+    return digest
+
+
+def extract_tarball(archive_path: Path, extract_dir: Path) -> Path:
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        result = subprocess.run(
+            ["tar", "-xzf", str(archive_path), "-C", str(extract_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise UpdaterError("Required tool 'tar' not found in PATH") from exc
+    if result.returncode != 0:
+        stderr = result.stderr.strip() or f"tar exited with status {result.returncode}"
+        raise UpdaterError(f"Failed to extract {archive_path.name}: {stderr}")
+
+    top_dirs = sorted(p for p in extract_dir.iterdir() if p.is_dir())
+    if not top_dirs:
+        raise UpdaterError(f"Archive {archive_path.name} did not contain a top-level directory")
+    return top_dirs[0]
+
+
+def _find_asar_file(
+    files_map: Mapping[str, Any],
+    target_name: str,
+    prefix: Path = Path(),
+) -> tuple[Mapping[str, Any], Path] | None:
+    direct = files_map.get(target_name)
+    if isinstance(direct, Mapping) and "files" not in direct:
+        return direct, prefix / target_name
+    for name, entry in files_map.items():
+        if isinstance(entry, Mapping) and isinstance(entry.get("files"), Mapping):
+            found = _find_asar_file(entry["files"], target_name, prefix / name)
+            if found is not None:
+                return found
+    return None
+
+
+def extract_hub_icon_from_asar(asar_path: Path) -> bytes:
+    if not asar_path.is_file():
+        raise UpdaterError(f"Hub ASAR archive not found: {asar_path}")
+
+    file_size = asar_path.stat().st_size
+    if file_size < 16:
+        raise UpdaterError(f"Corrupt or truncated ASAR archive: {asar_path}")
+
+    with open(asar_path, "rb") as fh:
+        prefix = fh.read(16)
+        _, header_size, _, json_size = struct.unpack("<IIII", prefix)
+        payload_base = 8 + header_size
+        if header_size < 8 or 16 + json_size > file_size or payload_base > file_size:
+            raise UpdaterError(f"Invalid ASAR header sizes in {asar_path}")
+
+        raw_header = fh.read(json_size)
+        try:
+            header = json.loads(raw_header.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpdaterError(f"Malformed ASAR header JSON in {asar_path}: {exc}") from exc
+
+        files_map = header.get("files") if isinstance(header, dict) else None
+        if not isinstance(files_map, Mapping):
+            raise UpdaterError(f"ASAR header missing 'files' map in {asar_path}")
+
+        located = _find_asar_file(files_map, "icon.png")
+        if located is None:
+            raise UpdaterError(f"icon.png not found inside {asar_path}")
+        entry, rel_path = located
+
+        if entry.get("unpacked"):
+            unpacked_path = asar_path.with_name(f"{asar_path.name}.unpacked") / rel_path
+            if not unpacked_path.is_file():
+                raise UpdaterError(f"Unpacked icon not found at {unpacked_path}")
+            icon_bytes = unpacked_path.read_bytes()
+        else:
+            raw_size = entry.get("size")
+            raw_offset = entry.get("offset")
+            if not isinstance(raw_size, int) or raw_size <= 0 or raw_offset is None:
+                raise UpdaterError(f"Invalid ASAR entry metadata for icon.png in {asar_path}")
+            try:
+                offset = int(raw_offset)
+            except (TypeError, ValueError) as exc:
+                raise UpdaterError(f"Invalid ASAR offset for icon.png in {asar_path}") from exc
+            if offset < 0 or payload_base + offset + raw_size > file_size:
+                raise UpdaterError(f"ASAR icon.png slice out of bounds in {asar_path}")
+            fh.seek(payload_base + offset)
+            icon_bytes = fh.read(raw_size)
+
+    if not icon_bytes.startswith(PNG_MAGIC):
+        raise UpdaterError(f"Extracted Hub icon from {asar_path} is not a valid PNG")
+    return icon_bytes
+
+
+def extract_icon(variant_key: str, bundle_dir: Path) -> bytes:
+    if variant_key == "app":
+        return extract_hub_icon_from_asar(bundle_dir / "resources" / "app.asar")
+    if variant_key == "ide":
+        icon_file = bundle_dir / "resources" / "app" / "resources" / "linux" / "code.png"
+        if not icon_file.is_file():
+            raise UpdaterError(f"IDE icon not found at {icon_file}")
+        icon_bytes = icon_file.read_bytes()
+        if not icon_bytes.startswith(PNG_MAGIC):
+            raise UpdaterError(f"IDE icon at {icon_file} is not a valid PNG")
+        return icon_bytes
+    raise UpdaterError(f"Unsupported variant for icon extraction: {variant_key}")
+
+
+def atomic_write_bytes(dest_path: Path, data: bytes, mode: int = 0o644) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.parent / f".{dest_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_symlink(target: Path | str, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = link_path.parent / f".{link_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        os.symlink(str(target), tmp_link)
+        os.replace(tmp_link, link_path)
+    except Exception:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
+def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
+    if not paths.proc_root.is_dir():
+        return []
+
+    roots: list[str] = []
+    for candidate in (paths.variant_root(variant_key), paths.legacy_dir(variant_key)):
+        roots.append(str(candidate))
+        try:
+            resolved = str(candidate.resolve())
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            pass
+
+    prefixes = [root.rstrip("/") + "/" for root in roots]
+    matched: list[int] = []
+
+    try:
+        entries = list(paths.proc_root.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe_target = os.readlink(entry / "exe")
+        except OSError:
+            continue
+
+        exe_target = exe_target.removesuffix(" (deleted)")
+
+        if any(exe_target == root or exe_target.startswith(prefix) for root, prefix in zip(roots, prefixes)):
+            matched.append(int(entry.name))
+
+    return sorted(matched)
+
+
+def get_installed_version(variant_key: str, paths: Paths) -> tuple[str | None, Path | None]:
+    for candidate in (paths.current_link(variant_key), paths.legacy_dir(variant_key)):
+        version_file = candidate / "version.txt"
+        if version_file.is_file():
+            try:
+                text = version_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if text:
+                return text, candidate
+    return None, None
+
+
+def _file_contains_legacy_marker(path: Path) -> bool:
+    try:
+        return LEGACY_MARKER in path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def preserve_legacy_desktop(variant_key: str, paths: Paths) -> bool:
+    short = VARIANTS[variant_key].short_name
+    local_desktop = paths.desktop_path(variant_key)
+    local_legacy = paths.applications_dir / f"{short}-legacy.desktop"
+    system_desktop = paths.system_applications_dir / f"{short}.desktop"
+    repositioned = False
+
+    if local_desktop.is_file() and _file_contains_legacy_marker(local_desktop):
+        paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(local_desktop, local_legacy)
+        repositioned = True
+
+    if system_desktop.is_file() and _file_contains_legacy_marker(system_desktop):
+        if not local_legacy.exists():
+            paths.applications_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(system_desktop, local_legacy)
+            repositioned = True
+
+    (paths.applications_dir / f"{short}-2.desktop").unlink(missing_ok=True)
+
+    return repositioned
+
+
+def render_desktop_entry(variant: VariantSpec, bin_path: Path) -> str:
+    return (
+        "[Desktop Entry]\n"
+        "Version=1.0\n"
+        "Type=Application\n"
+        f"Name={variant.pretty_name}\n"
+        f"Comment={variant.comment}\n"
+        "GenericName=Text Editor\n"
+        f"Exec={bin_path} {WAYLAND_FLAGS} %F\n"
+        f"Icon={variant.icon_name}\n"
+        "Terminal=false\n"
+        "Categories=Development;IDE;TextEditor;\n"
+        "MimeType=application/x-antigravity-workspace;\n"
+        "StartupNotify=true\n"
+        f"StartupWMClass={variant.wm_class}\n"
+        "Actions=new-empty-window;\n"
+        "Keywords=vscode;\n"
+        "\n"
+        "[Desktop Action new-empty-window]\n"
+        "Name=New Empty Window\n"
+        f"Exec={bin_path} {WAYLAND_FLAGS} --new-window %F\n"
+        f"Icon={variant.icon_name}\n"
+    )
+
+
+def _refresh_desktop_caches(paths: Paths) -> None:
+    if shutil.which("update-desktop-database"):
+        subprocess.run(
+            ["update-desktop-database", str(paths.applications_dir)],
+            capture_output=True,
+            check=False,
+        )
+    hicolor_root = paths.xdg_data_home / "icons" / "hicolor"
+    if shutil.which("gtk-update-icon-cache") and hicolor_root.is_dir():
+        subprocess.run(
+            ["gtk-update-icon-cache", "-f", "-t", str(hicolor_root)],
+            capture_output=True,
+            check=False,
+        )
+
+
+def write_desktop_integration(variant_key: str, paths: Paths) -> bool:
+    repositioned = preserve_legacy_desktop(variant_key, paths)
+    variant = VARIANTS[variant_key]
+    desktop_file = paths.desktop_path(variant_key)
+    content = render_desktop_entry(variant, paths.bin_link(variant_key))
+    atomic_write_bytes(desktop_file, content.encode("utf-8"), mode=0o644)
+    os.utime(desktop_file, None)
+    _refresh_desktop_caches(paths)
+    return repositioned
+
+
+def _path_contains_bin_dir(bin_dir: Path, env: Mapping[str, str]) -> bool:
+    raw_path = env.get("PATH", "")
+    resolved_bin = str(bin_dir)
+    tilde_bin = resolved_bin.replace(str(bin_dir.parent.parent), "~", 1)
+    entries = raw_path.split(os.pathsep) if raw_path else []
+    return resolved_bin in entries or tilde_bin in entries
+
+
+def _prune_old_versions(versions_dir: Path, keep_name: str) -> None:
+    if not versions_dir.is_dir():
+        return
+    for item in versions_dir.iterdir():
+        if item.name == keep_name:
+            continue
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+
+def _handle_running_processes(
+    variant_key: str,
+    paths: Paths,
+    *,
+    defer_if_running: bool,
+    assume_yes: bool,
+    is_tty: bool,
+    input_fn: Callable[[str], str],
+    out: Any,
+) -> bool:
+    """Return True if it is safe to proceed with swap, False if deferred/cancelled."""
+    pids = find_running_pids(variant_key, paths)
+    if not pids:
+        return True
+
+    variant = VARIANTS[variant_key]
+    pid_list = ", ".join(str(p) for p in pids)
+    if defer_if_running or not is_tty:
+        print(
+            f"{variant.pretty_name} is currently running (PIDs: {pid_list}); deferring update.",
+            file=out,
+        )
+        return False
+
+    if assume_yes:
+        print(
+            f"Warning: {variant.pretty_name} is running (PIDs: {pid_list}); continuing without stopping it.",
+            file=out,
+        )
+        return True
+
+    print(
+        f"Warning: {variant.pretty_name} is currently running (PIDs: {pid_list}).",
+        file=out,
+    )
+    answer = input_fn("Proceed with swapping installation while running? [y/N]: ").strip().lower()
+    if answer in ("y", "yes"):
+        return True
+    print("Update cancelled.", file=out)
+    return False
+
+
+def _swap_versioned_bundle(
+    variant_key: str,
+    version: str,
+    extracted_dir: Path,
+    paths: Paths,
+) -> None:
+    variant = VARIANTS[variant_key]
+    versions_dir = paths.versions_dir(variant_key)
+    versions_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = versions_dir / version
+    backup_dir: Path | None = None
+
+    if target_dir.exists():
+        backup_dir = versions_dir / f".{version}.bak-{secrets.token_hex(4)}"
+        os.rename(target_dir, backup_dir)
+
+    try:
+        os.rename(extracted_dir, target_dir)
+        atomic_symlink(Path("versions") / version, paths.current_link(variant_key))
+        atomic_symlink(
+            paths.current_link(variant_key) / variant.binary_name,
+            paths.bin_link(variant_key),
+        )
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            os.rename(backup_dir, target_dir)
+        raise
+
+
+def install_or_update_variant(
+    variant_key: str,
+    paths: Paths,
+    *,
+    custom_url: str | None = None,
+    dry_run: bool = False,
+    assume_yes: bool = False,
+    force: bool = False,
+    defer_if_running: bool = False,
+    machine: str | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    disk_usage: Callable[[Path], Any] = shutil.disk_usage,
+    env: Mapping[str, str] | None = None,
+    is_tty: bool | None = None,
+    input_fn: Callable[[str], str] = input,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    env_map = os.environ if env is None else env
+    tty = sys.stdin.isatty() if is_tty is None else is_tty
+    variant = VARIANTS[variant_key]
+
+    release = (
+        resolve_custom_url(variant_key, custom_url)
+        if custom_url
+        else resolve_upstream(variant_key, machine=machine, urlopen=urlopen)
+    )
+
+    installed_ver, _ = get_installed_version(variant_key, paths)
+    if (
+        not force
+        and not custom_url
+        and installed_ver is not None
+        and installed_ver == release.version
+    ):
+        print(f"{variant.pretty_name} is already up to date ({installed_ver}).", file=stream)
+        return 0
+
+    if dry_run:
+        action = "install" if installed_ver is None else f"update ({installed_ver} -> {release.version})"
+        print(
+            f"[dry-run] Would {action} {variant.pretty_name} from {release.url}",
+            file=stream,
+        )
+        return 0
+
+    if not _handle_running_processes(
+        variant_key,
+        paths,
+        defer_if_running=defer_if_running,
+        assume_yes=assume_yes,
+        is_tty=tty,
+        input_fn=input_fn,
+        out=stream,
+    ):
+        return 0
+
+    check_disk_space(paths.variant_root(variant_key), disk_usage=disk_usage)
+
+    staging_root = paths.staging_dir(variant_key)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staging_run = Path(tempfile.mkdtemp(prefix="stage-", dir=str(staging_root)))
+
+    try:
+        archive_path = staging_run / "package.tar.gz"
+        require_cl = release.sha256 is None
+        download_and_verify(
+            release.url,
+            archive_path,
+            expected_sha256=release.sha256,
+            require_content_length=require_cl,
+            urlopen=urlopen,
+        )
+
+        extracted_dir = extract_tarball(archive_path, staging_run / "extract")
+        binary_path = extracted_dir / variant.binary_name
+        if not binary_path.is_file():
+            raise UpdaterError(
+                f"Expected binary {variant.binary_name!r} not found in extracted archive"
+            )
+        current_mode = binary_path.stat().st_mode
+        os.chmod(binary_path, current_mode | 0o111)
+        (extracted_dir / "version.txt").write_text(f"{release.version}\n", encoding="utf-8")
+
+        icon_bytes = extract_icon(variant_key, extracted_dir)
+        _swap_versioned_bundle(variant_key, release.version, extracted_dir, paths)
+        atomic_write_bytes(paths.icon_path(variant_key), icon_bytes, mode=0o644)
+        repositioned = write_desktop_integration(variant_key, paths)
+        _prune_old_versions(paths.versions_dir(variant_key), keep_name=release.version)
+    finally:
+        shutil.rmtree(staging_run, ignore_errors=True)
+
+    print(f"Installed {variant.pretty_name} {release.version}.", file=stream)
+    if repositioned:
+        print(
+            f"Preserved legacy v1.x launcher as {variant.short_name}-legacy.desktop.",
+            file=stream,
+        )
+    if not _path_contains_bin_dir(paths.bin_dir, env_map):
+        print(
+            f"Note: {paths.bin_dir} is not in PATH. Add it to launch '{variant.binary_name}' from your shell.",
+            file=stream,
+        )
+    return 0
+
+
+def parse_sha256sums(content: str, filename: str) -> str | None:
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0], parts[1].lstrip("*").strip().removeprefix("./")
+        if name == filename and SHA256_RE.fullmatch(digest):
+            return digest.lower()
+    return None
+
+
+def _resolve_self_update_assets(release: Mapping[str, Any]) -> tuple[str, str]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise UpdaterError("GitHub release payload missing assets list")
+
+    asset_urls = {
+        asset["name"]: asset["browser_download_url"]
+        for asset in assets
+        if isinstance(asset, dict)
+        and isinstance(asset.get("name"), str)
+        and isinstance(asset.get("browser_download_url"), str)
+    }
+    sums_url = asset_urls.get("SHA256SUMS")
+    script_url = asset_urls.get("antigravity-update")
+    if not sums_url:
+        raise UpdaterError("Release is missing SHA256SUMS asset")
+    if not script_url:
+        raise UpdaterError("Release is missing antigravity-update asset")
+    return sums_url, script_url
+
+
+def self_update(
+    *,
+    target_script: Path | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    env: Mapping[str, str] | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    env_map = os.environ if env is None else env
+    script_path = Path(__file__).resolve() if target_script is None else target_script.resolve()
+
+    api_url = env_map.get("ANTIGRAVITY_RELEASE_API_URL")
+    if not api_url:
+        repo = env_map.get("ANTIGRAVITY_RELEASE_REPO") or DEFAULT_REPO
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+    release = http_get_json(api_url, urlopen=urlopen)
+    if not isinstance(release, dict):
+        raise UpdaterError(f"Unexpected GitHub release payload from {api_url}")
+
+    raw_tag = release.get("tag_name")
+    if not isinstance(raw_tag, str) or not raw_tag.strip():
+        raise UpdaterError("GitHub release payload missing tag_name")
+    latest_ver = raw_tag.strip().lstrip("v")
+    latest_key = version_key(latest_ver)
+    current_key = version_key(VERSION)
+
+    if not force and latest_key <= current_key:
+        print(f"antigravity-update is already up to date ({VERSION}).", file=stream)
+        return 0
+
+    if dry_run:
+        print(f"[dry-run] Would update antigravity-update {VERSION} -> {latest_ver}.", file=stream)
+        return 0
+
+    sums_url, script_url = _resolve_self_update_assets(release)
+
+    with _open_url(sums_url, urlopen=urlopen, timeout=30) as resp:
+        raw_sums = resp.read()
+    try:
+        sums_text = raw_sums.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UpdaterError(f"Malformed UTF-8 in SHA256SUMS from {sums_url}: {exc}") from exc
+
+    expected_sha = parse_sha256sums(sums_text, "antigravity-update")
+    if not expected_sha:
+        raise UpdaterError("SHA256SUMS does not contain an entry for antigravity-update")
+
+    tmp_path = (
+        script_path.parent
+        / f".{script_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        download_and_verify(
+            script_url,
+            tmp_path,
+            expected_sha256=expected_sha,
+            require_content_length=False,
+            urlopen=urlopen,
+        )
+        try:
+            source = tmp_path.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(tmp_path))
+        except (UnicodeDecodeError, SyntaxError) as exc:
+            raise UpdaterError(f"Downloaded antigravity-update failed syntax check: {exc}") from exc
+
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, script_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    print(f"Updated antigravity-update {VERSION} -> {latest_ver}.", file=stream)
+    return 0
+
+
+def cmd_check(
+    mode: str,
+    paths: Paths,
+    *,
+    as_json: bool = False,
+    machine: str | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    targets = list(VARIANTS.keys()) if mode == "all" else [normalize_variant(mode)]
+    results: list[dict[str, Any]] = []
+
+    for key in targets:
+        installed_ver, install_path = get_installed_version(key, paths)
+        release = resolve_upstream(key, machine=machine, urlopen=urlopen)
+        update_available = installed_ver is None or installed_ver != release.version
+        results.append(
+            {
+                "variant": key,
+                "name": VARIANTS[key].pretty_name,
+                "installed": installed_ver,
+                "latest": release.version,
+                "update_available": update_available,
+                "path": str(install_path) if install_path else None,
+            }
+        )
+
+    if as_json:
+        print(json.dumps(results, indent=2), file=stream)
+    else:
+        for item in results:
+            inst = item["installed"] or "not installed"
+            status = "update available" if item["update_available"] else "up to date"
+            print(f"{item['name']}: installed={inst}, latest={item['latest']} ({status})", file=stream)
+    return 0
+
+
+def cmd_status(paths: Paths, *, out: Any = None) -> int:
+    stream = sys.stdout if out is None else out
+    print(f"antigravity-update {VERSION}", file=stream)
+    for key, variant in VARIANTS.items():
+        installed_ver, install_path = get_installed_version(key, paths)
+        pids = find_running_pids(key, paths)
+        pid_text = ", ".join(str(p) for p in pids) if pids else "none"
+        if installed_ver and install_path:
+            print(
+                f"{variant.pretty_name} ({key}): {installed_ver} at {install_path} (running PIDs: {pid_text})",
+                file=stream,
+            )
+        else:
+            print(f"{variant.pretty_name} ({key}): not installed (running PIDs: {pid_text})", file=stream)
+    return 0
+
+
+def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
+    print("Select Antigravity variant to install:", file=out)
+    print("  1) Antigravity 2.0 (Hub / Agent)", file=out)
+    print("  2) Antigravity IDE", file=out)
+    choice = input_fn("Enter choice [1-2]: ").strip()
+    if choice == "1":
+        return "app"
+    if choice == "2":
+        return "ide"
+    raise UpdaterError(f"Invalid selection: {choice!r}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="antigravity-update",
+        description="Install and update Antigravity 2 (Hub) and Antigravity IDE in ~/.local.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_install = sub.add_parser("install", help="Install Antigravity 2 (Hub) or IDE")
+    p_install.add_argument("--mode", choices=["app", "ide", "agent"], default=None)
+    p_install.add_argument("--user", action="store_true", help="Compatibility no-op (always user-space)")
+    p_install.add_argument("--url", default=None, help="Custom HTTPS tarball URL")
+    p_install.add_argument("--dry-run", action="store_true")
+    p_install.add_argument("-y", "--yes", action="store_true")
+    p_install.add_argument("--force", action="store_true")
+    p_install.add_argument("--defer-if-running", action="store_true")
+
+    p_update = sub.add_parser("update", help="Update installed Antigravity variant(s)")
+    p_update.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all")
+    p_update.add_argument("--dry-run", action="store_true")
+    p_update.add_argument("-y", "--yes", action="store_true")
+    p_update.add_argument("--force", action="store_true")
+    p_update.add_argument("--defer-if-running", action="store_true")
+
+    p_check = sub.add_parser("check", help="Check upstream versions without modifying disk")
+    p_check.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all")
+    p_check.add_argument("--json", action="store_true")
+
+    sub.add_parser("status", help="Show installed variants, paths, and running PIDs")
+
+    p_self = sub.add_parser("self-update", help="Update antigravity-update from GitHub Releases")
+    p_self.add_argument("--dry-run", action="store_true")
+    p_self.add_argument("--force", action="store_true")
+
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    paths: Paths | None = None,
+    env: Mapping[str, str] | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    disk_usage: Callable[[Path], Any] = shutil.disk_usage,
+    machine: str | None = None,
+    is_tty: bool | None = None,
+    input_fn: Callable[[str], str] = input,
+    out: Any = None,
+    err: Any = None,
+) -> int:
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
+    env_map = os.environ if env is None else env
+    resolved_paths = Paths.from_env(env_map) if paths is None else paths
+    tty = sys.stdin.isatty() if is_tty is None else is_tty
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "status":
+            return cmd_status(resolved_paths, out=stdout)
+
+        if args.command == "check":
+            return cmd_check(
+                args.mode,
+                resolved_paths,
+                as_json=args.json,
+                machine=machine,
+                urlopen=urlopen,
+                out=stdout,
+            )
+
+        if args.command == "self-update":
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
+                return self_update(
+                    dry_run=args.dry_run,
+                    force=args.force,
+                    env=env_map,
+                    urlopen=urlopen,
+                    out=stdout,
+                )
+
+        if args.command == "install":
+            mode = args.mode
+            if mode is None:
+                if not tty:
+                    raise UpdaterError("--mode is required in non-interactive mode (app, ide, or agent)")
+                mode = _prompt_install_mode(input_fn, stdout)
+            variant_key = normalize_variant(mode)
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
+                return install_or_update_variant(
+                    variant_key,
+                    resolved_paths,
+                    custom_url=args.url,
+                    dry_run=args.dry_run,
+                    assume_yes=args.yes,
+                    force=args.force,
+                    defer_if_running=args.defer_if_running,
+                    machine=machine,
+                    urlopen=urlopen,
+                    disk_usage=disk_usage,
+                    env=env_map,
+                    is_tty=tty,
+                    input_fn=input_fn,
+                    out=stdout,
+                )
+
+        if args.command == "update":
+            if args.mode == "all":
+                targets = [
+                    key for key in VARIANTS if get_installed_version(key, resolved_paths)[0] is not None
+                ]
+                if not targets:
+                    print("No Antigravity variants are currently installed.", file=stdout)
+                    return 0
+            else:
+                targets = [normalize_variant(args.mode)]
+
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
+                for key in targets:
+                    install_or_update_variant(
+                        key,
+                        resolved_paths,
+                        dry_run=args.dry_run,
+                        assume_yes=args.yes,
+                        force=args.force,
+                        defer_if_running=args.defer_if_running,
+                        machine=machine,
+                        urlopen=urlopen,
+                        disk_usage=disk_usage,
+                        env=env_map,
+                        is_tty=tty,
+                        input_fn=input_fn,
+                        out=stdout,
+                    )
+            return 0
+
+        raise UpdaterError(f"Unknown command: {args.command}")
+    except UpdaterError as exc:
+        print(f"Error: {exc}", file=stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

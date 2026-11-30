@@ -17,7 +17,10 @@ import unittest
 import urllib.error
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 from test_core_updater import build_hub_tarball, build_ide_tarball, cli
 
@@ -76,6 +79,7 @@ def _workflow_triggers(workflow: dict) -> dict:
     return triggers
 
 
+@unittest.skipIf(yaml is None, "PyYAML not installed")
 class TestWorkflowDefinitions(unittest.TestCase):
     def test_release_workflow_structure_and_permissions(self) -> None:
         wf = _load_workflow(RELEASE_WORKFLOW)

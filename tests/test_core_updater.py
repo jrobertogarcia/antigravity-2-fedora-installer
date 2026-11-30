@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.message
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -13,6 +14,9 @@ import struct
 import tarfile
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+import urllib.response
 from collections import namedtuple
 from pathlib import Path
 from unittest import mock
@@ -431,6 +435,53 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertEqual(observed_dirs[0].parent, self.paths.staging_dir("app"))
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
+    def test_open_url_blocks_https_to_http_redirect_downgrade(self) -> None:
+        handler = cli._HttpsOnlyRedirectHandler()
+        orig_req = urllib.request.Request("https://example.com/start")
+        headers = email.message.Message()
+        headers["Location"] = "http://insecure.example.com/file"
+
+        with self.assertRaises(cli.UpdaterError):
+            handler.redirect_request(
+                orig_req, None, 302, "Found", headers, "http://insecure.example.com/file"
+            )
+
+        https_req = handler.redirect_request(
+            orig_req, None, 302, "Found", headers, "https://cdn.example.com/file"
+        )
+        self.assertIsInstance(https_req, urllib.request.Request)
+        assert https_req is not None
+        self.assertEqual(https_req.full_url, "https://cdn.example.com/file")
+
+        def fake_https_open(_self, _req):
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b""), headers, "https://example.com/start", code=302
+            )
+            resp.msg = "Found"
+            return resp
+
+        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_open):
+            with self.assertRaises(cli.UpdaterError) as ctx:
+                cli._open_url("https://example.com/start")
+        self.assertIn("Refusing non-HTTPS URL", str(ctx.exception))
+
+    def test_open_url_closes_http_error_response(self) -> None:
+        fp = io.BytesIO(b"not found")
+
+        def failing_urlopen(_req, timeout=30, context=None):
+            raise urllib.error.HTTPError(
+                "https://example.com/missing",
+                404,
+                "Not Found",
+                email.message.Message(),
+                fp,
+            )
+
+        with self.assertRaises(cli.UpdaterError) as ctx:
+            cli._open_url("https://example.com/missing", urlopen=failing_urlopen)
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertTrue(fp.closed)
+
 
 class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_fresh_install_upgrade_prune_and_failure_rollback(self) -> None:
@@ -626,6 +677,26 @@ class TestIconExtraction(BaseUpdaterTestCase):
         with self.assertRaises(cli.UpdaterError):
             cli.extract_hub_icon_from_asar(non_png_asar)
 
+    def test_asar_unpacked_icon_extraction_and_missing_unpacked_file(self) -> None:
+        for nested in (False, True):
+            bundle = self.root / f"hub_unpacked_{nested}"
+            asar_path = bundle / "resources" / "app.asar"
+            asar_path.parent.mkdir(parents=True)
+            if nested:
+                tree = {"assets": {"files": {"icon.png": {"size": len(FAKE_PNG), "unpacked": True}}}}
+                unpacked_icon = bundle / "resources" / "app.asar.unpacked" / "assets" / "icon.png"
+            else:
+                tree = {"icon.png": {"size": len(FAKE_PNG), "unpacked": True}}
+                unpacked_icon = bundle / "resources" / "app.asar.unpacked" / "icon.png"
+            asar_path.write_bytes(build_asar(tree, b""))
+
+            with self.assertRaises(cli.UpdaterError):
+                cli.extract_hub_icon_from_asar(asar_path)
+
+            unpacked_icon.parent.mkdir(parents=True)
+            unpacked_icon.write_bytes(FAKE_PNG)
+            self.assertEqual(cli.extract_hub_icon_from_asar(asar_path), FAKE_PNG)
+
 
 class TestDesktopIntegration(BaseUpdaterTestCase):
     def test_desktop_entry_content_and_v1_coexistence(self) -> None:
@@ -659,6 +730,26 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
         ide_desktop = self.paths.desktop_path("ide").read_text(encoding="utf-8")
         self.assertIn("StartupWMClass=antigravity-ide", ide_desktop)
         self.assertIn("Icon=antigravity-ide", ide_desktop)
+
+    def test_path_contains_bin_dir_normalizes_trailing_slashes(self) -> None:
+        bin_str = str(self.paths.bin_dir)
+        for path_value in (
+            bin_str,
+            f"/usr/bin:{bin_str}/",
+            f"/usr/bin:{bin_str}///",
+            "/usr/bin:~/.local/bin",
+            "/usr/bin:~/.local/bin/",
+        ):
+            self.assertTrue(
+                cli._path_contains_bin_dir(self.paths.bin_dir, {"PATH": path_value}),
+                f"Expected PATH={path_value!r} to match {bin_str}",
+            )
+
+        for env in ({}, {"PATH": ""}, {"PATH": "/usr/bin:~/.local/bin2"}, {"PATH": f"{bin_str}2"}):
+            self.assertFalse(
+                cli._path_contains_bin_dir(self.paths.bin_dir, env),
+                f"Expected env={env!r} not to match {bin_str}",
+            )
 
 
 class TestSelfUpdate(BaseUpdaterTestCase):
@@ -838,6 +929,142 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertIn("[dry-run]", out.getvalue())
         self.assertFalse(self.paths.variant_root("app").exists())
         self.assertFalse(self.paths.lock_path.exists())
+
+    def _seed_installed_variant(self, variant_key: str, version: str) -> Path:
+        ver_dir = self.paths.versions_dir(variant_key) / version
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        (ver_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
+        cli.atomic_symlink(Path("versions") / version, self.paths.current_link(variant_key))
+        return ver_dir
+
+    def test_main_check_json_and_human_output(self) -> None:
+        self._seed_installed_variant("app", "2.36.0")
+        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "10"}).encode()
+        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "20"}).encode()
+        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        ide_update = json.dumps(
+            {
+                "sha256hash": "a" * 64,
+                "url": "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity IDE.tar.gz",
+            }
+        ).encode()
+        urlopen, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (hub_rel, None),
+                cli.IDE_RELEASES_URL: (ide_rel, None),
+                ide_api: (ide_update, None),
+            }
+        )
+
+        json_out = io.StringIO()
+        rc_json = cli.main(
+            ["check", "--json"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            out=json_out,
+        )
+        self.assertEqual(rc_json, 0)
+        payload = json.loads(json_out.getvalue())
+        self.assertEqual(len(payload), 2)
+        by_variant = {item["variant"]: item for item in payload}
+        self.assertEqual(
+            by_variant["app"],
+            {
+                "variant": "app",
+                "name": cli.VARIANTS["app"].pretty_name,
+                "installed": "2.36.0",
+                "latest": "2.36.0",
+                "update_available": False,
+                "path": str(self.paths.current_link("app")),
+            },
+        )
+        self.assertEqual(
+            by_variant["ide"],
+            {
+                "variant": "ide",
+                "name": cli.VARIANTS["ide"].pretty_name,
+                "installed": None,
+                "latest": "2.9.0",
+                "update_available": True,
+                "path": None,
+            },
+        )
+
+        human_out = io.StringIO()
+        rc_human = cli.main(
+            ["check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            out=human_out,
+        )
+        self.assertEqual(rc_human, 0)
+        text = human_out.getvalue()
+        self.assertIn("Antigravity 2.0: installed=2.36.0, latest=2.36.0 (up to date)", text)
+        self.assertIn("Antigravity IDE: installed=not installed, latest=2.9.0 (update available)", text)
+
+    def test_main_status_reports_variants_pids_and_timer_state(self) -> None:
+        ver_dir = self._seed_installed_variant("app", "2.36.0")
+        pdir = self.proc_root / "4242"
+        pdir.mkdir(parents=True)
+        os.symlink(str(ver_dir / "antigravity"), pdir / "exe")
+
+        out = io.StringIO()
+        rc = cli.main(["status"], paths=self.paths, out=out)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn(f"antigravity-update {cli.VERSION}", text)
+        self.assertIn(
+            f"Antigravity 2.0 (app): 2.36.0 at {self.paths.current_link('app')} (running PIDs: 4242)",
+            text,
+        )
+        self.assertIn("Antigravity IDE (ide): not installed (running PIDs: none)", text)
+        self.assertIn("Auto-update: disabled", text)
+        self.assertIn("Background timer: not installed", text)
+
+    def test_main_update_mode_all_empty_and_installed_only(self) -> None:
+        urlopen_empty, seen_empty = make_router({})
+        out_empty = io.StringIO()
+        rc_empty = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_empty,
+            disk_usage=self.ok_disk,
+            is_tty=False,
+            out=out_empty,
+        )
+        self.assertEqual(rc_empty, 0)
+        self.assertIn("No Antigravity variants are currently installed.", out_empty.getvalue())
+        self.assertEqual(seen_empty, [])
+        self.assertFalse(self.paths.lock_path.exists())
+
+        self._seed_installed_variant("app", "2.35.0")
+        tarball = build_hub_tarball()
+        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "77"}).encode()
+        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-77/linux-x64/Antigravity.tar.gz"
+        urlopen, seen = make_router(
+            {
+                cli.HUB_RELEASES_URL: (hub_rel, None),
+                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
+            }
+        )
+        out_upgrade = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc_upgrade = cli.main(
+                ["update", "--mode", "all"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                is_tty=False,
+                out=out_upgrade,
+            )
+        self.assertEqual(rc_upgrade, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+        self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
+        self.assertNotIn(cli.IDE_RELEASES_URL, seen)
 
 
 if __name__ == "__main__":

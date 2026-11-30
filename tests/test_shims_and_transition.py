@@ -70,18 +70,6 @@ def _write_release_dir(release_dir: Path, tag: str = "remote", corrupt_sha: bool
     return cli_path
 
 
-def _base_env(home: Path, tmpdir: Path, record_path: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {
-        "HOME": str(home),
-        "TMPDIR": str(tmpdir),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "STUB_RECORD_PATH": str(record_path),
-    }
-    if extra:
-        env.update(extra)
-    return env
-
-
 class _ShimTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -101,9 +89,17 @@ class _ShimTestCase(unittest.TestCase):
         args: list[str],
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "STUB_RECORD_PATH": str(self.record),
+        }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [BASH_BIN, str(script), *args],
-            env=_base_env(self.home, self.tmpdir, self.record, extra_env),
+            env=env,
             capture_output=True,
             text=True,
         )

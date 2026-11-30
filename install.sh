@@ -109,19 +109,18 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     else
         python3 "$SOURCE_CLI" install "$@"
     fi
-    exit $?
+else
+    TARGET_DIR="$HOME/.local/bin"
+    TARGET_CLI="$TARGET_DIR/antigravity-update"
+    mkdir -p "$TARGET_DIR"
+
+    if [[ ! "$SOURCE_CLI" -ef "$TARGET_CLI" ]]; then
+        STAGE_CLI="$TARGET_DIR/.antigravity-update.tmp.$$"
+        cp "$SOURCE_CLI" "$STAGE_CLI"
+        chmod 0755 "$STAGE_CLI"
+        mv -f "$STAGE_CLI" "$TARGET_CLI"
+        STAGE_CLI=""
+    fi
+
+    "$TARGET_CLI" install "$@"
 fi
-
-TARGET_DIR="$HOME/.local/bin"
-TARGET_CLI="$TARGET_DIR/antigravity-update"
-mkdir -p "$TARGET_DIR"
-
-if [[ ! "$SOURCE_CLI" -ef "$TARGET_CLI" ]]; then
-    STAGE_CLI="$TARGET_DIR/.antigravity-update.tmp.$$"
-    cp "$SOURCE_CLI" "$STAGE_CLI"
-    chmod 0755 "$STAGE_CLI"
-    mv -f "$STAGE_CLI" "$TARGET_CLI"
-    STAGE_CLI=""
-fi
-
-"$TARGET_CLI" install "$@"

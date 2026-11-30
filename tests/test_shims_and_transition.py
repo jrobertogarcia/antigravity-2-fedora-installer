@@ -89,10 +89,15 @@ class _ShimTestCase(unittest.TestCase):
         args: list[str],
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        clean_path = os.pathsep.join(
+            entry
+            for entry in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+            if entry and not (Path(entry) / "antigravity-update").exists()
+        )
         env = {
             "HOME": str(self.home),
             "TMPDIR": str(self.tmpdir),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PATH": clean_path,
             "STUB_RECORD_PATH": str(self.record),
         }
         if extra_env:

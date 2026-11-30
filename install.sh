@@ -83,6 +83,7 @@ else
 
     REPO="${ANTIGRAVITY_RELEASE_REPO:-jrobertogarcia/antigravity-2-fedora-installer}"
     BASE_URL="${ANTIGRAVITY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/latest/download}"
+    BASE_URL="${BASE_URL%/}"
 
     TMP_DIR="$(mktemp -d)"
     curl -fsSL "${BASE_URL}/antigravity-update" -o "$TMP_DIR/antigravity-update"

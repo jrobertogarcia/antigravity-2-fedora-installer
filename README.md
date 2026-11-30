@@ -24,7 +24,7 @@ Or from a clone of this repository:
 - `--no-timer`: skip installing or enabling the systemd user update timer.
 - `-h`, `--help`: show all options without downloading or modifying disk.
 
-Apps install to `~/.local/share/<name>-Linux` with launchers in `~/.local/bin/antigravity` (app) and `~/.local/bin/antigravity-ide` (IDE). Ensure `~/.local/bin` is on your `PATH`.
+Apps install under `~/.local/share/antigravity-2/` with launchers in `~/.local/bin/antigravity` (app) and `~/.local/bin/antigravity-ide` (IDE). Ensure `~/.local/bin` is on your `PATH`.
 
 ## Updating and Day-2 Usage
 

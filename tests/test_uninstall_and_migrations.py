@@ -755,6 +755,31 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
         self.assertIn("Icon=antigravity\n", ide_desktop.read_text(encoding="utf-8"))
 
+    def test_v1_url_handler_and_system_pixmap_preserved(self) -> None:
+        self._seed_legacy_opt("app")
+        url_handler = self.sys_apps / "antigravity-url-handler.desktop"
+        url_handler.write_text(
+            "[Desktop Entry]\nExec=/usr/share/antigravity/antigravity --open-url %U\n",
+            encoding="utf-8",
+        )
+        sys_pixmap = self.sys_pixmaps / "antigravity.png"
+        sys_pixmap.write_bytes(FAKE_PNG)
+        self.legacy_v1_dir.mkdir()
+
+        found = cli.find_legacy_system_paths(["app"], self.paths)
+        self.assertNotIn(url_handler, found)
+        self.assertNotIn(sys_pixmap, found)
+
+        # Without v1.x markers, both legacy system files are included in cleanup
+        url_handler.write_text(
+            "[Desktop Entry]\nExec=/opt/antigravity-Linux/antigravity --open-url %U\n",
+            encoding="utf-8",
+        )
+        self.legacy_v1_dir.rmdir()
+        found_without_v1 = cli.find_legacy_system_paths(["app"], self.paths)
+        self.assertIn(url_handler, found_without_v1)
+        self.assertIn(sys_pixmap, found_without_v1)
+
 
 if __name__ == "__main__":
     unittest.main()

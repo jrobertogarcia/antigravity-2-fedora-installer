@@ -1,0 +1,38 @@
+name: Upstream Smoke Test
+
+on:
+  schedule:
+    # Runs daily at 06:00 UTC (offset from check-updates.yml at 00:00 UTC)
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      resolve_only:
+        description: 'Only verify upstream metadata and tarball URL reachability'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-smoke-test
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run upstream smoke test
+        env:
+          RESOLVE_ONLY: ${{ inputs.resolve_only }}
+        run: |
+          args=()
+          if [[ "${RESOLVE_ONLY}" == "true" ]]; then
+            args+=(--resolve-only)
+          fi
+          python3 .github/scripts/upstream-smoke-test.py "${args[@]}"

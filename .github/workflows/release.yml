@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate tag and CLI version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $tag (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          python3 - "$tag" <<'PY'
+          import importlib.machinery
+          import importlib.util
+          import sys
+
+          tag = sys.argv[1]
+          expected = tag.lstrip("v")
+          loader = importlib.machinery.SourceFileLoader("antigravity_update", "antigravity-update")
+          spec = importlib.util.spec_from_loader("antigravity_update", loader)
+          assert spec is not None
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules["antigravity_update"] = mod
+          loader.exec_module(mod)
+
+          if mod.VERSION != expected:
+              sys.exit(f"Tag {tag} does not match antigravity-update VERSION={mod.VERSION!r}")
+          print(f"Verified tag {tag} matches antigravity-update VERSION={mod.VERSION}")
+          PY
+
+      - name: Run pre-release checks
+        run: |
+          python3 -m py_compile antigravity-update .github/scripts/update-checker.py .github/scripts/upstream-smoke-test.py
+          bash -n install.sh uninstall.sh build.sh build-ide.sh
+          python3 -m unittest discover -s tests -v
+
+      - name: Stage assets and generate SHA256SUMS
+        run: |
+          mkdir -p dist
+          install -m 0755 antigravity-update dist/antigravity-update
+          (cd dist && sha256sum antigravity-update > SHA256SUMS)
+          (cd dist && sha256sum -c --strict SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/antigravity-update \
+            dist/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

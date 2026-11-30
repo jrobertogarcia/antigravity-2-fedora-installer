@@ -1,176 +1,99 @@
 #!/usr/bin/env bash
-
-# Antigravity 2.0 Fedora Uninstaller
-# Safe, robust, and clean removal utility with interactive menu.
-
 set -euo pipefail
 
-# Text formatters
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m' # No Color
+usage() {
+    cat <<'EOF'
+Usage: uninstall.sh [OPTIONS]
 
-echo -e "${BLUE}${BOLD}=== Antigravity Uninstaller ===${NC}"
-
-# Default values
-REMOVE_IDE=false
-REMOVE_APP=false
-INSTALL_SCOPE="all"
-
-show_help() {
-    cat << EOF
-Usage: $(basename "$0") [options]
+Delegate Antigravity 2.0 / Antigravity IDE uninstallation to antigravity-update.
 
 Options:
-  --ide       Uninstall Antigravity IDE only.
-  --app       Uninstall Antigravity 2.0 only.
-  --both      Uninstall both variants (complete cleanup).
-  --user      Limit scope to user space (~/.local) without requiring root privileges.
-  -h, --help  Show this help message.
+  --app, --agent   Uninstall Antigravity 2.0
+  --ide            Uninstall Antigravity IDE
+  --both           Uninstall both variants
+  --user           Limit cleanup to ~/.local without inspecting legacy system paths
+  --self, --purge  Also remove ~/.local/bin/antigravity-update
+  --dry-run        Preview actions without modifying disk
+  -y, --yes        Accept prompts automatically
+  -h, --help       Show this help message and exit
+
+Environment:
+  ANTIGRAVITY_RELEASE_REPO      GitHub repo for releases (default: jrobertogarcia/antigravity-2-fedora-installer)
+  ANTIGRAVITY_RELEASE_BASE_URL  Override release download base URL
 EOF
 }
 
-# Parse command line arguments
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --ide)
-            REMOVE_IDE=true
-            shift
-            ;;
-        --app|--agent)
-            REMOVE_APP=true
-            shift
-            ;;
-        --both)
-            REMOVE_IDE=true
-            REMOVE_APP=true
-            shift
-            ;;
-        --user)
-            INSTALL_SCOPE="user"
-            shift
-            ;;
+for arg in "$@"; do
+    case "$arg" in
         -h|--help)
-            show_help
+            usage
             exit 0
             ;;
-        *)
-            echo -e "${RED}Error: Unknown option '$1'${NC}" >&2
-            show_help
-            exit 1
+        --)
+            break
             ;;
     esac
 done
 
-# --- INTERACTIVE MENU ---
-if [[ "$REMOVE_IDE" == "false" && "$REMOVE_APP" == "false" ]]; then
-    if [[ ! -t 0 ]]; then
-        echo -e "${RED}Error: Standard input is not a terminal. Please specify what to remove using --ide, --app, or --both.${NC}" >&2
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required to run antigravity-update." >&2
+    exit 1
+fi
+
+TMP_DIR=""
+cleanup() {
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+fi
+
+CLI_PATH=""
+if [[ -f "$HOME/.local/bin/antigravity-update" ]]; then
+    CLI_PATH="$HOME/.local/bin/antigravity-update"
+elif [[ -z "${ANTIGRAVITY_RELEASE_BASE_URL:-}" && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/antigravity-update" ]]; then
+    CLI_PATH="$SCRIPT_DIR/antigravity-update"
+elif command -v antigravity-update >/dev/null 2>&1; then
+    CLI_PATH="$(command -v antigravity-update)"
+else
+    for tool in curl sha256sum; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Error: Required tool '${tool}' is missing." >&2
+            exit 1
+        fi
+    done
+
+    REPO="${ANTIGRAVITY_RELEASE_REPO:-jrobertogarcia/antigravity-2-fedora-installer}"
+    BASE_URL="${ANTIGRAVITY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/latest/download}"
+
+    TMP_DIR="$(mktemp -d)"
+    curl -fsSL "${BASE_URL}/antigravity-update" -o "$TMP_DIR/antigravity-update"
+    curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS"
+
+    checksum_line="$(grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?antigravity-update$' "$TMP_DIR/SHA256SUMS" | head -n 1 || true)"
+    if [[ -z "$checksum_line" ]]; then
+        echo "Error: SHA256SUMS does not contain a valid entry for antigravity-update." >&2
         exit 1
     fi
 
-    echo -e "\n${BOLD}Select what you want to uninstall:${NC}"
-    echo -e "  ${GREEN}1)${NC} Uninstall ${BOLD}Antigravity IDE${NC} only"
-    echo -e "  ${GREEN}2)${NC} Uninstall ${BOLD}Antigravity 2.0${NC} only"
-    echo -e "  ${GREEN}3)${NC} Uninstall ${BOLD}Both${NC} (Complete Cleanup)"
-    echo -ne "\nEnter an option [1-3]: "
-
-    read -r OPTION
-
-    case "$OPTION" in
-        1)
-            REMOVE_IDE=true
-            ;;
-        2)
-            REMOVE_APP=true
-            ;;
-        3)
-            REMOVE_IDE=true
-            REMOVE_APP=true
-            ;;
-        *)
-            echo -e "${RED}Invalid option. Canceling uninstallation.${NC}" >&2
-            exit 1
-            ;;
-    esac
-fi
-
-# Define target paths
-SYSTEM_DESKTOP_DIR="/usr/share/applications"
-USER_DESKTOP_DIR="$HOME/.local/share/applications"
-
-# Function to safely delete files/folders
-safe_remove() {
-    local target="$1"
-    local use_sudo="${2:-false}"
-
-    if [ -e "$target" ] || [ -L "$target" ]; then
-        echo -e "${YELLOW}Removing: $target${NC}"
-        if [ "$use_sudo" = "true" ]; then
-            sudo rm -rf "$target"
-        else
-            rm -rf "$target"
-        fi
-    fi
-}
-
-# --- UNINSTALLATION PROCESS ---
-
-# 1. System-wide removal (Requires sudo if components exist, only executed if scope is not "user")
-if [ "$INSTALL_SCOPE" != "user" ]; then
-    if [ "$REMOVE_APP" = "true" ]; then
-        echo -e "\n${BLUE}Checking for system-wide Antigravity 2.0 components...${NC}"
-        safe_remove "/opt/antigravity-Linux" "true"
-        safe_remove "/opt/Antigravity-Linux" "true"
-        safe_remove "/opt/Antigravity-x64" "true"
-        safe_remove "/usr/local/bin/antigravity" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity.desktop" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity-legacy.desktop" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity-2.desktop" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity-url-handler.desktop" "true"
+    if ! printf '%s\n' "$checksum_line" | (cd "$TMP_DIR" && sha256sum -c --status -); then
+        echo "Error: SHA-256 verification failed for downloaded antigravity-update." >&2
+        exit 1
     fi
 
-    if [ "$REMOVE_IDE" = "true" ]; then
-        echo -e "\n${BLUE}Checking for system-wide Antigravity IDE components...${NC}"
-        safe_remove "/opt/antigravity-ide-Linux" "true"
-        safe_remove "/usr/local/bin/antigravity-ide" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity-ide.desktop" "true"
-        safe_remove "$SYSTEM_DESKTOP_DIR/antigravity-ide-legacy.desktop" "true"
-    fi
-
-    # Refresh system-wide desktop database if needed
-    if [ -d "$SYSTEM_DESKTOP_DIR" ]; then
-        sudo update-desktop-database "$SYSTEM_DESKTOP_DIR" || true
-    fi
+    chmod 0755 "$TMP_DIR/antigravity-update"
+    CLI_PATH="$TMP_DIR/antigravity-update"
 fi
 
-
-# 2. User-local removal (No sudo required)
-if [ "$REMOVE_APP" = "true" ]; then
-    echo -e "\n${BLUE}Checking for user-local Antigravity 2.0 components...${NC}"
-    safe_remove "$HOME/.local/share/antigravity-Linux" "false"
-    safe_remove "$HOME/.local/share/Antigravity-Linux" "false"
-    safe_remove "$HOME/.local/share/Antigravity-x64" "false"
-    safe_remove "$HOME/.local/bin/antigravity" "false"
-    safe_remove "$USER_DESKTOP_DIR/antigravity.desktop" "false"
-    safe_remove "$USER_DESKTOP_DIR/antigravity-legacy.desktop" "false"
-    safe_remove "$USER_DESKTOP_DIR/antigravity-2.desktop" "false"
+if [[ -x "$CLI_PATH" ]]; then
+    "$CLI_PATH" uninstall "$@"
+else
+    python3 "$CLI_PATH" uninstall "$@"
 fi
-
-if [ "$REMOVE_IDE" = "true" ]; then
-    echo -e "\n${BLUE}Checking for user-local Antigravity IDE components...${NC}"
-    safe_remove "$HOME/.local/share/antigravity-ide-Linux" "false"
-    safe_remove "$HOME/.local/bin/antigravity-ide" "false"
-    safe_remove "$USER_DESKTOP_DIR/antigravity-ide.desktop" "false"
-    safe_remove "$USER_DESKTOP_DIR/antigravity-ide-legacy.desktop" "false"
-fi
-
-# Refresh user desktop database if needed
-if [ -d "$USER_DESKTOP_DIR" ]; then
-    update-desktop-database "$USER_DESKTOP_DIR" || true
-fi
-
-echo -e "\n${GREEN}${BOLD}✓ Uninstallation task completed successfully!${NC}"

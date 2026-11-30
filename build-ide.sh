@@ -2,8 +2,12 @@
 set -euo pipefail
 
 RED='\033[0;31m'
+YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
+
+echo -e "${YELLOW}Warning: Local RPM builds (build-ide.sh) are deprecated and scheduled for removal in a future release.${NC}" >&2
+echo -e "${YELLOW}Use antigravity-update (or ./install.sh) for user-space installation and automatic updates instead.${NC}" >&2
 
 for tool in spectool rpkg; do
     if ! command -v "$tool" &> /dev/null; then

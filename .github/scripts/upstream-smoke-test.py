@@ -53,41 +53,33 @@ def probe_url_reachable(
     cli.require_https(url)
     user_agent = f"antigravity-update/{cli.VERSION}"
     context = ssl.create_default_context()
+    # Some origins reject HEAD with 405; fall back to a 1-byte Range GET.
+    attempts = (
+        ("HEAD", {"User-Agent": user_agent}, ""),
+        ("GET", {"User-Agent": user_agent, "Range": "bytes=0-0"}, " via Range GET"),
+    )
 
-    def _send(method: str, extra_headers: dict[str, str] | None = None) -> int:
-        headers = {"User-Agent": user_agent}
-        if extra_headers:
-            headers.update(extra_headers)
+    for idx, (method, headers, suffix) in enumerate(attempts):
         req = urllib.request.Request(url, headers=headers, method=method)
-        with urlopen(req, timeout=timeout, context=context) as resp:
-            status = _response_status(resp)
+        try:
+            with urlopen(req, timeout=timeout, context=context) as resp:
+                status = _response_status(resp)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 405 and idx == 0:
+                continue
+            raise cli.UpdaterError(f"HTTP {code} probing {url}{suffix}") from exc
+        except urllib.error.URLError as exc:
+            raise cli.UpdaterError(f"Network error probing {url}{suffix}: {exc.reason}") from exc
+        except OSError as exc:
+            raise cli.UpdaterError(f"Network error probing {url}{suffix}: {exc}") from exc
+
         if status not in (200, 206):
             raise cli.UpdaterError(f"Unexpected HTTP status {status} probing {url} via {method}")
         return status
 
-    try:
-        return _send("HEAD")
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        if code != 405:
-            raise cli.UpdaterError(f"HTTP {code} probing {url}") from exc
-    except urllib.error.URLError as exc:
-        raise cli.UpdaterError(f"Network error probing {url}: {exc.reason}") from exc
-    except OSError as exc:
-        raise cli.UpdaterError(f"Network error probing {url}: {exc}") from exc
-
-    # Some origins reject HEAD; fall back to a 1-byte range GET.
-    try:
-        return _send("GET", {"Range": "bytes=0-0"})
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        raise cli.UpdaterError(f"HTTP {code} probing {url} via Range GET") from exc
-    except urllib.error.URLError as exc:
-        raise cli.UpdaterError(f"Network error probing {url} via Range GET: {exc.reason}") from exc
-    except OSError as exc:
-        raise cli.UpdaterError(f"Network error probing {url} via Range GET: {exc}") from exc
+    raise AssertionError("unreachable")
 
 
 def smoke_test_variant(

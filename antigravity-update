@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import ssl
 import struct
@@ -26,7 +27,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 VERSION = "0.1.0"
 DEFAULT_REPO = "jrobertogarcia/antigravity-2-fedora-installer"
@@ -72,6 +73,8 @@ class VariantSpec:
     icon_name: str
     wm_class: str
     comment: str
+    rpm_name: str
+    legacy_dir_names: tuple[str, ...]
 
 
 VARIANTS: dict[str, VariantSpec] = {
@@ -82,6 +85,8 @@ VARIANTS: dict[str, VariantSpec] = {
         icon_name="antigravity",
         wm_class="Antigravity",
         comment="Experience liftoff",
+        rpm_name="antigravity2",
+        legacy_dir_names=("antigravity-Linux", "Antigravity-Linux", "Antigravity-x64"),
     ),
     "ide": VariantSpec(
         short_name="antigravity-ide",
@@ -90,6 +95,8 @@ VARIANTS: dict[str, VariantSpec] = {
         icon_name="antigravity-ide",
         wm_class="antigravity-ide",
         comment="Experience liftoff (IDE)",
+        rpm_name="antigravity2-ide",
+        legacy_dir_names=("antigravity-ide-Linux",),
     ),
 }
 
@@ -112,6 +119,10 @@ class Paths:
     xdg_state_home: Path
     proc_root: Path = Path("/proc")
     system_applications_dir: Path = Path("/usr/share/applications")
+    opt_dir: Path = Path("/opt")
+    system_bin_dir: Path = Path("/usr/local/bin")
+    system_pixmaps_dir: Path = Path("/usr/share/pixmaps")
+    ostree_booted_path: Path = Path("/run/ostree-booted")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Paths:
@@ -121,8 +132,12 @@ class Paths:
         state_home = Path(source.get("XDG_STATE_HOME") or (home / ".local" / "state"))
         return cls(home=home, xdg_data_home=data_home, xdg_state_home=state_home)
 
+    @property
+    def app_data_root(self) -> Path:
+        return self.xdg_data_home / "antigravity-2"
+
     def variant_root(self, variant_key: str) -> Path:
-        return self.xdg_data_home / "antigravity-2" / variant_key
+        return self.app_data_root / variant_key
 
     def versions_dir(self, variant_key: str) -> Path:
         return self.variant_root(variant_key) / "versions"
@@ -133,15 +148,29 @@ class Paths:
     def current_link(self, variant_key: str) -> Path:
         return self.variant_root(variant_key) / "current"
 
+    def legacy_user_dirs(self, variant_key: str) -> tuple[Path, ...]:
+        return tuple(self.xdg_data_home / name for name in VARIANTS[variant_key].legacy_dir_names)
+
+    def legacy_opt_dirs(self, variant_key: str) -> tuple[Path, ...]:
+        return tuple(self.opt_dir / name for name in VARIANTS[variant_key].legacy_dir_names)
+
     def legacy_dir(self, variant_key: str) -> Path:
-        return self.xdg_data_home / f"{VARIANTS[variant_key].short_name}-Linux"
+        return self.legacy_user_dirs(variant_key)[0]
 
     @property
     def bin_dir(self) -> Path:
         return self.home / ".local" / "bin"
 
+    @property
+    def cli_bin_path(self) -> Path:
+        return self.bin_dir / "antigravity-update"
+
     def bin_link(self, variant_key: str) -> Path:
         return self.bin_dir / VARIANTS[variant_key].binary_name
+
+    @property
+    def pixmaps_dir(self) -> Path:
+        return self.xdg_data_home / "pixmaps"
 
     @property
     def icons_dir(self) -> Path:
@@ -158,8 +187,12 @@ class Paths:
         return self.applications_dir / f"{VARIANTS[variant_key].short_name}.desktop"
 
     @property
+    def state_dir(self) -> Path:
+        return self.xdg_state_home / "antigravity-update"
+
+    @property
     def lock_path(self) -> Path:
-        return self.xdg_state_home / "antigravity-update" / "update.lock"
+        return self.state_dir / "update.lock"
 
 
 class FileLock:
@@ -548,7 +581,7 @@ def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
         return []
 
     roots: list[str] = []
-    for candidate in (paths.variant_root(variant_key), paths.legacy_dir(variant_key)):
+    for candidate in (paths.variant_root(variant_key), *paths.legacy_user_dirs(variant_key)):
         roots.append(str(candidate))
         try:
             resolved = str(candidate.resolve())
@@ -582,7 +615,7 @@ def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
 
 
 def get_installed_version(variant_key: str, paths: Paths) -> tuple[str | None, Path | None]:
-    for candidate in (paths.current_link(variant_key), paths.legacy_dir(variant_key)):
+    for candidate in (paths.current_link(variant_key), *paths.legacy_user_dirs(variant_key)):
         version_file = candidate / "version.txt"
         if version_file.is_file():
             try:
@@ -684,6 +717,319 @@ def _path_contains_bin_dir(bin_dir: Path, env: Mapping[str, str]) -> bool:
     return resolved_bin in entries or tilde_bin in entries
 
 
+def _path_exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _remove_path(path: Path) -> bool:
+    if path.is_symlink():
+        path.unlink()
+        return True
+    if not path.exists():
+        return False
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+    return True
+
+
+def _has_any_installed_variant(paths: Paths, *, exclude: Sequence[str] = ()) -> bool:
+    for key in VARIANTS:
+        if key in exclude:
+            continue
+        if _path_exists(paths.variant_root(key)):
+            return True
+        if any(_path_exists(d) for d in paths.legacy_user_dirs(key)):
+            return True
+    return False
+
+
+def is_fedora_atomic(paths: Paths) -> bool:
+    return paths.ostree_booted_path.exists()
+
+
+def detect_installed_rpm(
+    variant_key: str,
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> tuple[str, str] | None:
+    rpm_name = VARIANTS[variant_key].rpm_name
+    try:
+        result = run_cmd(["rpm", "-q", rpm_name], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return None
+    if result.returncode != 0:
+        return None
+    remove_cmd = (
+        f"rpm-ostree uninstall {rpm_name}"
+        if is_fedora_atomic(paths)
+        else f"sudo dnf remove {rpm_name}"
+    )
+    return rpm_name, remove_cmd
+
+
+def report_legacy_rpm(
+    variant_key: str,
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    out: Any = None,
+) -> bool:
+    detected = detect_installed_rpm(variant_key, paths, run_cmd=run_cmd)
+    if detected is None:
+        return False
+    stream = sys.stdout if out is None else out
+    rpm_name, remove_cmd = detected
+    print(
+        f"Warning: Legacy RPM package '{rpm_name}' is installed and may cause duplicate launchers.",
+        file=stream,
+    )
+    print(f"Remove it manually with: {remove_cmd}", file=stream)
+    return True
+
+
+def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_if_exists(candidate: Path) -> None:
+        if candidate not in seen and _path_exists(candidate):
+            seen.add(candidate)
+            found.append(candidate)
+
+    for key in variant_keys:
+        variant = VARIANTS[key]
+        for opt_dir in paths.legacy_opt_dirs(key):
+            add_if_exists(opt_dir)
+        add_if_exists(paths.system_bin_dir / variant.binary_name)
+
+        sys_desktop = paths.system_applications_dir / f"{variant.short_name}.desktop"
+        if not _file_contains_legacy_marker(sys_desktop):
+            add_if_exists(sys_desktop)
+
+        add_if_exists(paths.system_applications_dir / f"{variant.short_name}-2.desktop")
+        if key == "app":
+            add_if_exists(paths.system_applications_dir / "antigravity-url-handler.desktop")
+
+    if found:
+        sys_pixmap = paths.system_pixmaps_dir / "antigravity.png"
+        other_keys = [k for k in VARIANTS if k not in variant_keys]
+        other_has_opt = any(
+            _path_exists(d) for k in other_keys for d in paths.legacy_opt_dirs(k)
+        )
+        if not other_has_opt:
+            add_if_exists(sys_pixmap)
+
+    return found
+
+
+def build_sudo_cleanup_commands(
+    legacy_paths: Sequence[Path],
+    paths: Paths,
+) -> list[list[str]]:
+    if not legacy_paths:
+        return []
+    cmds: list[list[str]] = [["sudo", "rm", "-rf", "--", *[str(p) for p in legacy_paths]]]
+    if (
+        any(p.parent == paths.system_applications_dir for p in legacy_paths)
+        and paths.system_applications_dir.is_dir()
+    ):
+        cmds.append(["sudo", "update-desktop-database", str(paths.system_applications_dir)])
+    return cmds
+
+
+def handle_legacy_system_cleanup(
+    legacy_paths: Sequence[Path],
+    paths: Paths,
+    *,
+    context: str,
+    dry_run: bool,
+    assume_yes: bool,
+    is_tty: bool,
+    input_fn: Callable[[str], str],
+    run_cmd: Callable[..., Any],
+    out: Any,
+    fail_on_error: bool,
+) -> bool:
+    if not legacy_paths:
+        return False
+
+    cmds = build_sudo_cleanup_commands(legacy_paths, paths)
+    formatted_cmds = [shlex.join(cmd) for cmd in cmds]
+
+    if context == "migration":
+        print(
+            "Legacy system-wide Antigravity files detected. Antigravity now installs in ~/.local "
+            "(no root required); your ~/.config/ user data is untouched.",
+            file=out,
+        )
+    else:
+        print("Legacy system-wide Antigravity files detected:", file=out)
+
+    for path in legacy_paths:
+        print(f"  {path}", file=out)
+    print("Cleanup command(s):", file=out)
+    for cmd_str in formatted_cmds:
+        print(f"  {cmd_str}", file=out)
+
+    if dry_run:
+        print("[dry-run] Skipping sudo cleanup.", file=out)
+        return False
+
+    if not is_tty:
+        print(
+            "Non-interactive mode: not invoking sudo. Run the command(s) above manually to remove legacy system files.",
+            file=out,
+        )
+        return False
+
+    if not assume_yes:
+        answer = input_fn("Remove these legacy system files with sudo? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Skipped legacy system cleanup. You can run the command(s) above manually.", file=out)
+            return False
+
+    for cmd in cmds:
+        try:
+            result = run_cmd(cmd, check=False)
+        except FileNotFoundError as exc:
+            msg = "'sudo' not found in PATH"
+            if fail_on_error:
+                raise UpdaterError(msg) from exc
+            print(f"Warning: {msg}. Run the command(s) above manually.", file=out)
+            return False
+        if result.returncode != 0:
+            msg = f"Legacy system cleanup failed (exit {result.returncode}): {shlex.join(cmd)}"
+            if fail_on_error:
+                raise UpdaterError(msg)
+            print(f"Warning: {msg}", file=out)
+            print("Run the command(s) above manually to finish cleanup.", file=out)
+            return False
+
+    return True
+
+
+def _update_legacy_desktop_icon(variant_key: str, paths: Paths) -> bool:
+    variant = VARIANTS[variant_key]
+    if variant.icon_name == "antigravity":
+        return False
+    desktop_file = paths.desktop_path(variant_key)
+    if not desktop_file.is_file() or _file_contains_legacy_marker(desktop_file):
+        return False
+    try:
+        text = desktop_file.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    updated = re.sub(r"^Icon=antigravity$", f"Icon={variant.icon_name}", text, flags=re.MULTILINE)
+    if updated == text:
+        return False
+    atomic_write_bytes(desktop_file, updated.encode("utf-8"), mode=0o644)
+    os.utime(desktop_file, None)
+    return True
+
+
+def migrate_legacy_user_pixmap(
+    variant_key: str,
+    paths: Paths,
+    *,
+    dry_run: bool = False,
+    out: Any = None,
+) -> bool:
+    stream = sys.stdout if out is None else out
+    variant = VARIANTS[variant_key]
+    shared_pixmap = paths.pixmaps_dir / "antigravity.png"
+    variant_pixmap = paths.pixmaps_dir / f"{variant.icon_name}.png"
+    candidates = [variant_pixmap] if variant_pixmap == shared_pixmap else [variant_pixmap, shared_pixmap]
+    existing = [p for p in candidates if _path_exists(p)]
+    if not existing:
+        return False
+
+    other_keys = [k for k in VARIANTS if k != variant_key]
+    other_needs_shared = any(
+        any(_path_exists(d) for d in paths.legacy_user_dirs(k)) and not paths.icon_path(k).is_file()
+        for k in other_keys
+    )
+
+    target_icon = paths.icon_path(variant_key)
+    needs_copy = not target_icon.is_file()
+    to_unlink = [p for p in existing if p != shared_pixmap or not other_needs_shared]
+
+    if not needs_copy and not to_unlink:
+        return False
+
+    if dry_run:
+        if needs_copy:
+            print(f"[dry-run] Would migrate legacy pixmap to {target_icon}.", file=stream)
+        for pixmap in to_unlink:
+            print(f"[dry-run] Would remove legacy pixmap {pixmap}.", file=stream)
+        return True
+
+    migrated = False
+    if needs_copy:
+        for src in existing:
+            try:
+                data = src.read_bytes()
+            except OSError:
+                continue
+            if data.startswith(PNG_MAGIC):
+                atomic_write_bytes(target_icon, data, mode=0o644)
+                migrated = True
+                break
+
+    desktop_updated = target_icon.is_file() and _update_legacy_desktop_icon(variant_key, paths)
+    if migrated or desktop_updated:
+        _refresh_desktop_caches(paths)
+
+    for pixmap in to_unlink:
+        pixmap.unlink(missing_ok=True)
+
+    with contextlib.suppress(OSError):
+        paths.pixmaps_dir.rmdir()
+
+    if migrated or desktop_updated or to_unlink:
+        print(f"Migrated legacy user icon pixmaps for {variant.pretty_name}.", file=stream)
+        return True
+    return False
+
+
+def _cleanup_legacy_user_dirs(variant_key: str, paths: Paths) -> list[Path]:
+    removed: list[Path] = []
+    for legacy_dir in paths.legacy_user_dirs(variant_key):
+        if _remove_path(legacy_dir):
+            removed.append(legacy_dir)
+    return removed
+
+
+def _run_legacy_migrations(
+    variant_key: str,
+    paths: Paths,
+    *,
+    dry_run: bool,
+    assume_yes: bool,
+    is_tty: bool,
+    input_fn: Callable[[str], str],
+    run_cmd: Callable[..., Any],
+    out: Any,
+) -> None:
+    migrate_legacy_user_pixmap(variant_key, paths, dry_run=dry_run, out=out)
+    report_legacy_rpm(variant_key, paths, run_cmd=run_cmd, out=out)
+    legacy_sys = find_legacy_system_paths([variant_key], paths)
+    handle_legacy_system_cleanup(
+        legacy_sys,
+        paths,
+        context="migration",
+        dry_run=dry_run,
+        assume_yes=assume_yes,
+        is_tty=is_tty,
+        input_fn=input_fn,
+        run_cmd=run_cmd,
+        out=out,
+        fail_on_error=False,
+    )
+
+
 def _prune_old_versions(versions_dir: Path, keep_name: str) -> None:
     if not versions_dir.is_dir():
         return
@@ -782,6 +1128,7 @@ def install_or_update_variant(
     env: Mapping[str, str] | None = None,
     is_tty: bool | None = None,
     input_fn: Callable[[str], str] = input,
+    run_cmd: Callable[..., Any] = subprocess.run,
     out: Any = None,
 ) -> int:
     stream = sys.stdout if out is None else out
@@ -803,6 +1150,16 @@ def install_or_update_variant(
         and installed_ver == release.version
     ):
         print(f"{variant.pretty_name} is already up to date ({installed_ver}).", file=stream)
+        _run_legacy_migrations(
+            variant_key,
+            paths,
+            dry_run=dry_run,
+            assume_yes=assume_yes,
+            is_tty=tty,
+            input_fn=input_fn,
+            run_cmd=run_cmd,
+            out=stream,
+        )
         return 0
 
     if dry_run:
@@ -810,6 +1167,19 @@ def install_or_update_variant(
         print(
             f"[dry-run] Would {action} {variant.pretty_name} from {release.url}",
             file=stream,
+        )
+        for legacy_dir in paths.legacy_user_dirs(variant_key):
+            if _path_exists(legacy_dir):
+                print(f"[dry-run] Would remove legacy user directory {legacy_dir}.", file=stream)
+        _run_legacy_migrations(
+            variant_key,
+            paths,
+            dry_run=True,
+            assume_yes=assume_yes,
+            is_tty=tty,
+            input_fn=input_fn,
+            run_cmd=run_cmd,
+            out=stream,
         )
         return 0
 
@@ -859,7 +1229,10 @@ def install_or_update_variant(
     finally:
         shutil.rmtree(staging_run, ignore_errors=True)
 
+    removed_legacy_dirs = _cleanup_legacy_user_dirs(variant_key, paths)
     print(f"Installed {variant.pretty_name} {release.version}.", file=stream)
+    for legacy_dir in removed_legacy_dirs:
+        print(f"Removed legacy user directory {legacy_dir}.", file=stream)
     if repositioned:
         print(
             f"Preserved legacy v1.x launcher as {variant.short_name}-legacy.desktop.",
@@ -870,6 +1243,16 @@ def install_or_update_variant(
             f"Note: {paths.bin_dir} is not in PATH. Add it to launch '{variant.binary_name}' from your shell.",
             file=stream,
         )
+    _run_legacy_migrations(
+        variant_key,
+        paths,
+        dry_run=False,
+        assume_yes=assume_yes,
+        is_tty=tty,
+        input_fn=input_fn,
+        run_cmd=run_cmd,
+        out=stream,
+    )
     return 0
 
 
@@ -1052,6 +1435,166 @@ def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
     raise UpdaterError(f"Invalid selection: {choice!r}")
 
 
+def _prompt_uninstall_targets(input_fn: Callable[[str], str], out: Any) -> list[str]:
+    print("Select what you want to uninstall:", file=out)
+    print("  1) Uninstall Antigravity IDE only", file=out)
+    print("  2) Uninstall Antigravity 2.0 only", file=out)
+    print("  3) Uninstall Both (Complete Cleanup)", file=out)
+    choice = input_fn("Enter an option [1-3]: ").strip()
+    if choice == "1":
+        return ["ide"]
+    if choice == "2":
+        return ["app"]
+    if choice == "3":
+        return ["app", "ide"]
+    raise UpdaterError(f"Invalid selection: {choice!r}")
+
+
+def _cleanup_state_dir(paths: Paths) -> None:
+    if not paths.state_dir.is_dir():
+        return
+    for item in paths.state_dir.iterdir():
+        if item.is_file() or item.is_symlink():
+            item.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        paths.state_dir.rmdir()
+
+
+def _collect_uninstall_user_paths(
+    targets: Sequence[str],
+    paths: Paths,
+    *,
+    include_shared_pixmap: bool,
+) -> list[Path]:
+    user_candidates: list[Path] = []
+    for key in targets:
+        variant = VARIANTS[key]
+        user_candidates.append(paths.variant_root(key))
+        user_candidates.extend(paths.legacy_user_dirs(key))
+        user_candidates.append(paths.bin_link(key))
+        user_candidates.append(paths.icon_path(key))
+
+        desktop = paths.desktop_path(key)
+        if not _file_contains_legacy_marker(desktop):
+            user_candidates.append(desktop)
+
+        user_candidates.append(paths.applications_dir / f"{variant.short_name}-2.desktop")
+        if variant.icon_name != "antigravity":
+            user_candidates.append(paths.pixmaps_dir / f"{variant.icon_name}.png")
+
+    if include_shared_pixmap:
+        user_candidates.append(paths.pixmaps_dir / "antigravity.png")
+    return user_candidates
+
+
+def _resolve_uninstall_targets(
+    args: argparse.Namespace,
+    *,
+    is_tty: bool,
+    input_fn: Callable[[str], str],
+    out: Any,
+) -> list[str]:
+    if args.both:
+        return ["app", "ide"]
+    targets: list[str] = []
+    if args.app:
+        targets.append("app")
+    if args.ide:
+        targets.append("ide")
+    if targets:
+        return targets
+    if not is_tty:
+        raise UpdaterError("Specify --app/--agent, --ide, or --both in non-interactive mode")
+    return _prompt_uninstall_targets(input_fn, out)
+
+
+def uninstall_variants(
+    variant_keys: Sequence[str],
+    paths: Paths,
+    *,
+    user_only: bool = False,
+    remove_self: bool = False,
+    dry_run: bool = False,
+    assume_yes: bool = False,
+    is_tty: bool | None = None,
+    input_fn: Callable[[str], str] = input,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    tty = sys.stdin.isatty() if is_tty is None else is_tty
+    targets = list(dict.fromkeys(normalize_variant(k) for k in variant_keys))
+
+    for key in targets:
+        pids = find_running_pids(key, paths)
+        if pids:
+            pid_list = ", ".join(str(p) for p in pids)
+            print(
+                f"Warning: {VARIANTS[key].pretty_name} is currently running (PIDs: {pid_list}).",
+                file=stream,
+            )
+
+    any_remaining = _has_any_installed_variant(paths, exclude=targets)
+    user_candidates = _collect_uninstall_user_paths(
+        targets, paths, include_shared_pixmap=not any_remaining
+    )
+
+    removed_user_any = False
+    for path in user_candidates:
+        if not _path_exists(path):
+            continue
+        removed_user_any = True
+        if dry_run:
+            print(f"[dry-run] Would remove {path}.", file=stream)
+        else:
+            _remove_path(path)
+            print(f"Removed {path}.", file=stream)
+
+    if not dry_run:
+        with contextlib.suppress(OSError):
+            paths.pixmaps_dir.rmdir()
+        with contextlib.suppress(OSError):
+            paths.app_data_root.rmdir()
+        if removed_user_any:
+            _refresh_desktop_caches(paths)
+
+    legacy_sys: list[Path] = []
+    if not user_only:
+        legacy_sys = find_legacy_system_paths(targets, paths)
+        handle_legacy_system_cleanup(
+            legacy_sys,
+            paths,
+            context="uninstall",
+            dry_run=dry_run,
+            assume_yes=assume_yes,
+            is_tty=tty,
+            input_fn=input_fn,
+            run_cmd=run_cmd,
+            out=stream,
+            fail_on_error=True,
+        )
+
+    removed_self_any = False
+    if remove_self:
+        if _path_exists(paths.cli_bin_path):
+            removed_self_any = True
+            if dry_run:
+                print(f"[dry-run] Would remove {paths.cli_bin_path}.", file=stream)
+            else:
+                _remove_path(paths.cli_bin_path)
+                print(f"Removed {paths.cli_bin_path}.", file=stream)
+    elif not any_remaining:
+        print(
+            f"Note: {paths.cli_bin_path} was kept. Pass --self or --purge to remove it.",
+            file=stream,
+        )
+
+    if not removed_user_any and not legacy_sys and not removed_self_any:
+        print("No installed Antigravity files found for the selected variant(s).", file=stream)
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="antigravity-update",
@@ -1086,6 +1629,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_self.add_argument("--dry-run", action="store_true")
     p_self.add_argument("--force", action="store_true")
 
+    p_uninstall = sub.add_parser("uninstall", help="Uninstall Antigravity 2 (Hub) and/or IDE")
+    p_uninstall.add_argument("--app", "--agent", dest="app", action="store_true", help="Uninstall Antigravity 2.0")
+    p_uninstall.add_argument("--ide", action="store_true", help="Uninstall Antigravity IDE")
+    p_uninstall.add_argument("--both", action="store_true", help="Uninstall both variants")
+    p_uninstall.add_argument(
+        "--user",
+        action="store_true",
+        help="Limit cleanup to ~/.local without inspecting legacy system paths",
+    )
+    p_uninstall.add_argument(
+        "--self",
+        "--purge",
+        dest="remove_self",
+        action="store_true",
+        help="Also remove ~/.local/bin/antigravity-update",
+    )
+    p_uninstall.add_argument("--dry-run", action="store_true")
+    p_uninstall.add_argument("-y", "--yes", action="store_true")
+
     return parser
 
 
@@ -1099,6 +1661,7 @@ def main(
     machine: str | None = None,
     is_tty: bool | None = None,
     input_fn: Callable[[str], str] = input,
+    run_cmd: Callable[..., Any] = subprocess.run,
     out: Any = None,
     err: Any = None,
 ) -> int:
@@ -1159,6 +1722,7 @@ def main(
                     env=env_map,
                     is_tty=tty,
                     input_fn=input_fn,
+                    run_cmd=run_cmd,
                     out=stdout,
                 )
 
@@ -1189,9 +1753,31 @@ def main(
                         env=env_map,
                         is_tty=tty,
                         input_fn=input_fn,
+                        run_cmd=run_cmd,
                         out=stdout,
                     )
             return 0
+
+        if args.command == "uninstall":
+            targets = _resolve_uninstall_targets(args, is_tty=tty, input_fn=input_fn, out=stdout)
+
+            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            with lock_ctx:
+                rc = uninstall_variants(
+                    targets,
+                    resolved_paths,
+                    user_only=args.user,
+                    remove_self=args.remove_self,
+                    dry_run=args.dry_run,
+                    assume_yes=args.yes,
+                    is_tty=tty,
+                    input_fn=input_fn,
+                    run_cmd=run_cmd,
+                    out=stdout,
+                )
+            if not args.dry_run and not _has_any_installed_variant(resolved_paths):
+                _cleanup_state_dir(resolved_paths)
+            return rc
 
         raise UpdaterError(f"Unknown command: {args.command}")
     except UpdaterError as exc:

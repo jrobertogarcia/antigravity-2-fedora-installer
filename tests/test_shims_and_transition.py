@@ -82,7 +82,7 @@ def _base_env(home: Path, tmpdir: Path, record_path: Path, extra: dict[str, str]
     return env
 
 
-class TestInstallShim(unittest.TestCase):
+class _ShimTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -95,6 +95,21 @@ class TestInstallShim(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _run_shim(
+        self,
+        script: Path,
+        args: list[str],
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [BASH_BIN, str(script), *args],
+            env=_base_env(self.home, self.tmpdir, self.record, extra_env),
+            capture_output=True,
+            text=True,
+        )
+
+
+class TestInstallShim(_ShimTestCase):
     def test_local_sibling_bootstrap_and_flag_forwarding(self) -> None:
         clone_dir = self.root / "clone"
         clone_dir.mkdir()
@@ -110,12 +125,7 @@ class TestInstallShim(unittest.TestCase):
             "https://example.com/Antigravity IDE.tar.gz",
             "--no-timer",
         ]
-        res = subprocess.run(
-            [BASH_BIN, str(clone_dir / "install.sh"), *args],
-            env=_base_env(self.home, self.tmpdir, self.record),
-            capture_output=True,
-            text=True,
-        )
+        res = self._run_shim(clone_dir / "install.sh", args)
         self.assertEqual(res.returncode, 0, res.stderr)
 
         installed = self.home / ".local" / "bin" / "antigravity-update"
@@ -131,17 +141,10 @@ class TestInstallShim(unittest.TestCase):
         release_dir = self.root / "release"
         _write_release_dir(release_dir, tag="remote-release")
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            INSTALL_SH,
+            ["--mode", "ide", "-y"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(INSTALL_SH), "--mode", "ide", "-y"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
@@ -157,17 +160,10 @@ class TestInstallShim(unittest.TestCase):
     def test_help_flags_exit_zero_without_writing_or_downloading(self) -> None:
         for flag in ("-h", "--help"):
             with self.subTest(flag=flag):
-                env = _base_env(
-                    self.home,
-                    self.tmpdir,
-                    self.record,
+                res = self._run_shim(
+                    INSTALL_SH,
+                    [flag],
                     {"ANTIGRAVITY_RELEASE_BASE_URL": "file:///nonexistent/release"},
-                )
-                res = subprocess.run(
-                    [BASH_BIN, str(INSTALL_SH), flag],
-                    env=env,
-                    capture_output=True,
-                    text=True,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("--mode", res.stdout)
@@ -182,12 +178,7 @@ class TestInstallShim(unittest.TestCase):
         shutil.copy2(INSTALL_SH, clone_dir / "install.sh")
         _write_stub_cli(clone_dir / "antigravity-update", "local-dry-run")
 
-        res = subprocess.run(
-            [BASH_BIN, str(clone_dir / "install.sh"), "--dry-run", "--mode", "app"],
-            env=_base_env(self.home, self.tmpdir, self.record),
-            capture_output=True,
-            text=True,
-        )
+        res = self._run_shim(clone_dir / "install.sh", ["--dry-run", "--mode", "app"])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse((self.home / ".local" / "bin" / "antigravity-update").exists())
 
@@ -200,17 +191,10 @@ class TestInstallShim(unittest.TestCase):
         release_dir = self.root / "release"
         _write_release_dir(release_dir, tag="remote-dry-run")
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            INSTALL_SH,
+            ["--mode", "ide", "--dry-run"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(INSTALL_SH), "--mode", "ide", "--dry-run"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse((self.home / ".local" / "bin" / "antigravity-update").exists())
@@ -227,17 +211,10 @@ class TestInstallShim(unittest.TestCase):
         release_dir = self.root / "bad-sha"
         _write_release_dir(release_dir, tag="bad", corrupt_sha=True)
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            INSTALL_SH,
+            ["--mode", "app"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(INSTALL_SH), "--mode", "app"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("SHA-256", res.stderr)
@@ -249,17 +226,10 @@ class TestInstallShim(unittest.TestCase):
         release_dir = self.root / "missing-entry"
         _write_release_dir(release_dir, tag="missing", omit_entry=True)
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            INSTALL_SH,
+            ["--mode", "app"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(INSTALL_SH), "--mode", "app"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("SHA256SUMS", res.stderr)
@@ -269,31 +239,13 @@ class TestInstallShim(unittest.TestCase):
     def test_missing_python3_fails_clearly(self) -> None:
         empty_path = self.root / "empty-path"
         empty_path.mkdir()
-        env = _base_env(self.home, self.tmpdir, self.record, {"PATH": str(empty_path)})
 
-        res = subprocess.run(
-            [BASH_BIN, str(INSTALL_SH), "--mode", "app"],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        res = self._run_shim(INSTALL_SH, ["--mode", "app"], {"PATH": str(empty_path)})
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("python3", res.stderr)
 
 
-class TestUninstallShim(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.home = self.root / "home"
-        self.home.mkdir()
-        self.tmpdir = self.root / "tmp"
-        self.tmpdir.mkdir()
-        self.record = self.root / "record.json"
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
+class TestUninstallShim(_ShimTestCase):
     def test_installed_local_bin_takes_precedence_and_forwards_flags(self) -> None:
         local_bin = self.home / ".local" / "bin"
         local_bin.mkdir(parents=True)
@@ -314,12 +266,7 @@ class TestUninstallShim(unittest.TestCase):
             with self.subTest(flags=flags):
                 if self.record.exists():
                     self.record.unlink()
-                res = subprocess.run(
-                    [BASH_BIN, str(clone_dir / "uninstall.sh"), *flags],
-                    env=_base_env(self.home, self.tmpdir, self.record),
-                    capture_output=True,
-                    text=True,
-                )
+                res = self._run_shim(clone_dir / "uninstall.sh", flags)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 recorded = json.loads(self.record.read_text(encoding="utf-8"))
                 self.assertEqual(recorded["tag"], "installed-local")
@@ -331,12 +278,7 @@ class TestUninstallShim(unittest.TestCase):
         shutil.copy2(UNINSTALL_SH, clone_dir / "uninstall.sh")
         _write_stub_cli(clone_dir / "antigravity-update", "sibling")
 
-        res = subprocess.run(
-            [BASH_BIN, str(clone_dir / "uninstall.sh"), "--ide", "-y"],
-            env=_base_env(self.home, self.tmpdir, self.record),
-            capture_output=True,
-            text=True,
-        )
+        res = self._run_shim(clone_dir / "uninstall.sh", ["--ide", "-y"])
         self.assertEqual(res.returncode, 0, res.stderr)
         recorded = json.loads(self.record.read_text(encoding="utf-8"))
         self.assertEqual(recorded["tag"], "sibling")
@@ -350,17 +292,10 @@ class TestUninstallShim(unittest.TestCase):
         standalone_dir.mkdir()
         shutil.copy2(UNINSTALL_SH, standalone_dir / "uninstall.sh")
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            standalone_dir / "uninstall.sh",
+            ["--both", "-y"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(standalone_dir / "uninstall.sh"), "--both", "-y"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         recorded = json.loads(self.record.read_text(encoding="utf-8"))
@@ -376,12 +311,7 @@ class TestUninstallShim(unittest.TestCase):
 
         for flag in ("-h", "--help"):
             with self.subTest(flag=flag):
-                res = subprocess.run(
-                    [BASH_BIN, str(UNINSTALL_SH), flag],
-                    env=_base_env(self.home, self.tmpdir, self.record),
-                    capture_output=True,
-                    text=True,
-                )
+                res = self._run_shim(UNINSTALL_SH, [flag])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("--app", res.stdout)
                 self.assertIn("--self", res.stdout)
@@ -395,17 +325,10 @@ class TestUninstallShim(unittest.TestCase):
         standalone_dir.mkdir()
         shutil.copy2(UNINSTALL_SH, standalone_dir / "uninstall.sh")
 
-        env = _base_env(
-            self.home,
-            self.tmpdir,
-            self.record,
+        res = self._run_shim(
+            standalone_dir / "uninstall.sh",
+            ["--app"],
             {"ANTIGRAVITY_RELEASE_BASE_URL": release_dir.as_uri()},
-        )
-        res = subprocess.run(
-            [BASH_BIN, str(standalone_dir / "uninstall.sh"), "--app"],
-            env=env,
-            capture_output=True,
-            text=True,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("SHA-256", res.stderr)

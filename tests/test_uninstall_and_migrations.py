@@ -426,6 +426,31 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
             self.assertEqual(rc, 0)
             self.assertFalse(self.paths.cli_bin_path.exists())
 
+    def test_kept_cli_note_omitted_when_cli_bin_missing(self) -> None:
+        self._seed_variant("app")
+        self.assertFalse(self.paths.cli_bin_path.exists())
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.main(
+                ["uninstall", "--app"],
+                paths=self.paths,
+                is_tty=False,
+                out=out,
+            )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("was kept. Pass --self or --purge", out.getvalue())
+
+        out_empty = io.StringIO()
+        rc_empty = cli.main(
+            ["uninstall", "--both"],
+            paths=self.paths,
+            is_tty=False,
+            out=out_empty,
+        )
+        self.assertEqual(rc_empty, 0)
+        self.assertNotIn("was kept", out_empty.getvalue())
+
 
 class TestOptMigrationDuringInstall(BaseMigrationTestCase):
     def _hub_router(self, version: str = "2.36.0"):

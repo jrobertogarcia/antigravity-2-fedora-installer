@@ -142,6 +142,7 @@ class Paths:
     opt_dir: Path = Path("/opt")
     system_bin_dir: Path = Path("/usr/local/bin")
     system_pixmaps_dir: Path = Path("/usr/share/pixmaps")
+    legacy_v1_dir: Path = Path(LEGACY_MARKER)
     ostree_booted_path: Path = Path("/run/ostree-booted")
     nm_online_path: Path = Path("/usr/bin/nm-online")
 
@@ -907,7 +908,9 @@ def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[
 
         add_if_exists(paths.system_applications_dir / f"{variant.short_name}-2.desktop")
         if key == "app":
-            add_if_exists(paths.system_applications_dir / "antigravity-url-handler.desktop")
+            url_handler = paths.system_applications_dir / "antigravity-url-handler.desktop"
+            if not _file_contains_legacy_marker(url_handler):
+                add_if_exists(url_handler)
 
     if found:
         sys_pixmap = paths.system_pixmaps_dir / "antigravity.png"
@@ -915,7 +918,7 @@ def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[
         other_has_opt = any(
             _path_exists(d) for k in other_keys for d in paths.legacy_opt_dirs(k)
         )
-        if not other_has_opt:
+        if not other_has_opt and not _path_exists(paths.legacy_v1_dir):
             add_if_exists(sys_pixmap)
 
     return found

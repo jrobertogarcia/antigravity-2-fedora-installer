@@ -145,6 +145,7 @@ class BaseUpdaterTestCase(unittest.TestCase):
         self.sys_bin.mkdir()
         self.sys_pixmaps = self.root / "sys_pixmaps"
         self.sys_pixmaps.mkdir()
+        self.legacy_v1_dir = self.root / "legacy_v1"
         self.ostree_booted = self.root / "ostree-booted"
         self.nm_online = self.root / "nm-online"
         self.paths = cli.Paths(
@@ -157,6 +158,7 @@ class BaseUpdaterTestCase(unittest.TestCase):
             opt_dir=self.opt_dir,
             system_bin_dir=self.sys_bin,
             system_pixmaps_dir=self.sys_pixmaps,
+            legacy_v1_dir=self.legacy_v1_dir,
             ostree_booted_path=self.ostree_booted,
             nm_online_path=self.nm_online,
         )

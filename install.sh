@@ -5,15 +5,15 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Bootstrap ~/.local/bin/antigravity-update and install Antigravity 2.0 or Antigravity IDE.
+Install Antigravity 2.0 or Antigravity IDE into ~/.local.
 
 Options:
-  --mode <app|ide|agent>  Variant to install (prompted if omitted)
+  --mode <app|ide|agent>  App to install (prompted if omitted)
   --user                  Compatibility no-op (always installs to ~/.local)
-  --url <url>             Override the upstream tarball download URL
-  --dry-run               Preview actions without modifying ~/.local
+  --url <url>             Override upstream tarball URL
+  --dry-run               Preview actions without making changes
   -y, --yes               Accept prompts automatically
-  --no-timer              Do not install or enable the systemd user timer
+  --no-timer              Skip enabling the systemd user update timer
   -h, --help              Show this help message and exit
 
 Environment:

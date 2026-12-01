@@ -416,31 +416,29 @@ class TestUpdateCheckerAndReadmeTransition(unittest.TestCase):
         for src in (APP_SPEC, IDE_SPEC, INSTALL_SH, README_MD):
             shutil.copy2(src, dest / src.name)
 
-    def test_update_app_and_ide_leave_install_sh_unchanged(self) -> None:
+    def test_update_app_and_ide_leave_install_sh_and_readme_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = Path(tmp)
             self._make_repo_fixture(repo_dir)
             install_before = (repo_dir / "install.sh").read_bytes()
+            readme_before = (repo_dir / "README.md").read_bytes()
 
             update_checker.update_app(str(repo_dir), "2.99.0", "123456")
             update_checker.update_ide(str(repo_dir), "2.88.0", "654321")
 
             self.assertEqual((repo_dir / "install.sh").read_bytes(), install_before)
+            self.assertEqual((repo_dir / "README.md").read_bytes(), readme_before)
             self.assertEqual(update_checker.get_current_spec_version(str(repo_dir / "antigravity2.spec")), "2.99.0")
             self.assertEqual(update_checker.get_current_spec_version(str(repo_dir / "antigravity2-ide.spec")), "2.88.0")
 
-            readme = (repo_dir / "README.md").read_text(encoding="utf-8")
-            self.assertIn("antigravity2-2.99.0-", readme)
-            self.assertIn("antigravity2-ide-2.88.0-", readme)
-
-    def test_main_pr_body_omits_install_sh_for_all_update_modes(self) -> None:
+    def test_main_pr_body_omits_install_sh_and_readme_for_all_update_modes(self) -> None:
         cases = [
-            ("app-only", {"app": ("9.0.0", "111"), "ide": ("2.9.0", "222")}, ["antigravity2.spec", "README.md"]),
-            ("ide-only", {"app": ("2.36.0", "111"), "ide": ("9.1.0", "222")}, ["antigravity2-ide.spec", "README.md"]),
+            ("app-only", {"app": ("9.0.0", "111"), "ide": ("2.9.0", "222")}, ["antigravity2.spec"]),
+            ("ide-only", {"app": ("2.36.0", "111"), "ide": ("9.1.0", "222")}, ["antigravity2-ide.spec"]),
             (
                 "both",
                 {"app": ("9.0.0", "111"), "ide": ("9.1.0", "222")},
-                ["antigravity2.spec", "antigravity2-ide.spec", "README.md"],
+                ["antigravity2.spec", "antigravity2-ide.spec"],
             ),
         ]
         for label, releases, expected_files in cases:
@@ -460,16 +458,17 @@ class TestUpdateCheckerAndReadmeTransition(unittest.TestCase):
                 output = gh_out.read_text(encoding="utf-8")
                 self.assertIn("update_needed=true", output)
                 self.assertNotIn("install.sh", output)
+                self.assertNotIn("README.md", output)
                 for expected in expected_files:
                     self.assertIn(f"- `{expected}`", output)
 
-    def test_readme_matches_current_spec_versions(self) -> None:
-        app_ver = update_checker.get_current_spec_version(str(APP_SPEC))
-        ide_ver = update_checker.get_current_spec_version(str(IDE_SPEC))
+    def test_readme_deprecates_rpm_builds_without_hardcoded_rpm_filenames(self) -> None:
         readme = README_MD.read_text(encoding="utf-8")
 
-        self.assertRegex(readme, rf"antigravity2-{re.escape(app_ver)}-")
-        self.assertRegex(readme, rf"antigravity2-ide-{re.escape(ide_ver)}-")
+        self.assertNotRegex(readme, r"antigravity2-(?:ide-)?[0-9.]+-.*\.rpm")
+        self.assertIn("deprecated", readme.lower())
+        self.assertIn("install.sh", readme)
+        self.assertIn("antigravity-update", readme)
 
 
 if __name__ == "__main__":

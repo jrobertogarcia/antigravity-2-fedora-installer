@@ -5,15 +5,15 @@ usage() {
     cat <<'EOF'
 Usage: uninstall.sh [OPTIONS]
 
-Delegate Antigravity 2.0 / Antigravity IDE uninstallation to antigravity-update.
+Uninstall Antigravity 2.0 or Antigravity IDE.
 
 Options:
   --app, --agent   Uninstall Antigravity 2.0
   --ide            Uninstall Antigravity IDE
-  --both           Uninstall both variants
-  --user           Limit cleanup to ~/.local without inspecting legacy system paths
-  --self, --purge  Also remove ~/.local/bin/antigravity-update
-  --dry-run        Preview actions without modifying disk
+  --both           Uninstall both
+  --user           Only remove files under ~/.local
+  --self, --purge  Also remove antigravity-update
+  --dry-run        Preview actions without making changes
   -y, --yes        Accept prompts automatically
   -h, --help       Show this help message and exit
 

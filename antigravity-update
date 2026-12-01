@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""User-space installer and updater for Antigravity 2 (Hub) and Antigravity IDE."""
+"""Installer and updater for Antigravity 2.0 and IDE."""
 
 from __future__ import annotations
 
@@ -2021,8 +2021,8 @@ def cmd_config(
 
 
 def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
-    print("Select Antigravity variant to install:", file=out)
-    print("  1) Antigravity 2.0 (Hub / Agent)", file=out)
+    print("Select what to install:", file=out)
+    print("  1) Antigravity 2.0", file=out)
     print("  2) Antigravity IDE", file=out)
     choice = input_fn("Enter choice [1-2]: ").strip()
     if choice == "1":
@@ -2033,15 +2033,15 @@ def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
 
 
 def _prompt_uninstall_targets(input_fn: Callable[[str], str], out: Any) -> list[str]:
-    print("Select what you want to uninstall:", file=out)
-    print("  1) Uninstall Antigravity IDE only", file=out)
-    print("  2) Uninstall Antigravity 2.0 only", file=out)
-    print("  3) Uninstall Both (Complete Cleanup)", file=out)
-    choice = input_fn("Enter an option [1-3]: ").strip()
+    print("Select what to uninstall:", file=out)
+    print("  1) Antigravity 2.0", file=out)
+    print("  2) Antigravity IDE", file=out)
+    print("  3) Both", file=out)
+    choice = input_fn("Enter choice [1-3]: ").strip()
     if choice == "1":
-        return ["ide"]
-    if choice == "2":
         return ["app"]
+    if choice == "2":
+        return ["ide"]
     if choice == "3":
         return ["app", "ide"]
     raise UpdaterError(f"Invalid selection: {choice!r}")
@@ -2199,75 +2199,71 @@ def uninstall_variants(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="antigravity-update",
-        description="Install and update Antigravity 2 (Hub) and Antigravity IDE in ~/.local.",
+        description="Install and update Antigravity 2.0 and IDE.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, title="commands", metavar="<command>")
 
-    p_install = sub.add_parser("install", help="Install Antigravity 2 (Hub) or IDE")
-    p_install.add_argument("--mode", choices=["app", "ide", "agent"], default=None)
-    p_install.add_argument("--user", action="store_true", help="Compatibility no-op (always user-space)")
-    p_install.add_argument("--url", default=None, help="Custom HTTPS tarball URL")
-    p_install.add_argument("--dry-run", action="store_true")
-    p_install.add_argument("-y", "--yes", action="store_true")
-    p_install.add_argument("--force", action="store_true")
-    p_install.add_argument("--defer-if-running", action="store_true")
-    p_install.add_argument("--no-timer", action="store_true", help="Do not install or enable the systemd user timer")
+    p_install = sub.add_parser("install", help="Install Antigravity 2.0 or Antigravity IDE")
+    p_install.add_argument("--mode", choices=["app", "ide", "agent"], default=None, help="App to install (app/agent or ide)")
+    p_install.add_argument("--user", action="store_true", help="Compatibility no-op (always installs to ~/.local)")
+    p_install.add_argument("--url", default=None, help="Override upstream tarball URL")
+    p_install.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
+    p_install.add_argument("-y", "--yes", action="store_true", help="Accept prompts automatically")
+    p_install.add_argument("--force", action="store_true", help="Reinstall even if already up to date")
+    p_install.add_argument("--defer-if-running", action="store_true", help="Skip if the app is currently running")
+    p_install.add_argument("--no-timer", action="store_true", help="Skip enabling the systemd user update timer")
 
-    p_update = sub.add_parser("update", help="Update installed Antigravity variant(s)")
-    p_update.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all")
-    p_update.add_argument("--dry-run", action="store_true")
-    p_update.add_argument("-y", "--yes", action="store_true")
-    p_update.add_argument("--force", action="store_true")
-    p_update.add_argument("--defer-if-running", action="store_true")
+    p_update = sub.add_parser("update", help="Update installed apps")
+    p_update.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all", help="What to update (default: all)")
+    p_update.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
+    p_update.add_argument("-y", "--yes", action="store_true", help="Accept prompts automatically")
+    p_update.add_argument("--force", action="store_true", help="Reinstall even if already up to date")
+    p_update.add_argument("--defer-if-running", action="store_true", help="Skip if the app is currently running")
 
-    p_check = sub.add_parser("check", help="Check upstream versions without modifying disk")
-    p_check.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all")
-    p_check.add_argument("--json", action="store_true")
+    p_check = sub.add_parser("check", help="Check for upstream updates")
+    p_check.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all", help="What to check (default: all)")
+    p_check.add_argument("--json", action="store_true", help="Output as JSON")
 
-    sub.add_parser("status", help="Show installed variants, paths, and running PIDs")
+    sub.add_parser("status", help="Show installed versions, paths, and running PIDs")
 
     p_self = sub.add_parser("self-update", help="Update antigravity-update from GitHub Releases")
-    p_self.add_argument("--dry-run", action="store_true")
-    p_self.add_argument("--force", action="store_true")
+    p_self.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
+    p_self.add_argument("--force", action="store_true", help="Reinstall even if already up to date")
 
-    p_uninstall = sub.add_parser("uninstall", help="Uninstall Antigravity 2 (Hub) and/or IDE")
+    p_uninstall = sub.add_parser("uninstall", help="Uninstall Antigravity 2.0 or Antigravity IDE")
     p_uninstall.add_argument("--app", "--agent", dest="app", action="store_true", help="Uninstall Antigravity 2.0")
     p_uninstall.add_argument("--ide", action="store_true", help="Uninstall Antigravity IDE")
-    p_uninstall.add_argument("--both", action="store_true", help="Uninstall both variants")
-    p_uninstall.add_argument(
-        "--user",
-        action="store_true",
-        help="Limit cleanup to ~/.local without inspecting legacy system paths",
-    )
+    p_uninstall.add_argument("--both", action="store_true", help="Uninstall both")
+    p_uninstall.add_argument("--user", action="store_true", help="Only remove files under ~/.local")
     p_uninstall.add_argument(
         "--self",
         "--purge",
         dest="remove_self",
         action="store_true",
-        help="Also remove ~/.local/bin/antigravity-update",
+        help="Also remove antigravity-update",
     )
-    p_uninstall.add_argument("--dry-run", action="store_true")
-    p_uninstall.add_argument("-y", "--yes", action="store_true")
+    p_uninstall.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
+    p_uninstall.add_argument("-y", "--yes", action="store_true", help="Accept prompts automatically")
 
-    sub.add_parser("background-check", help="Run non-interactive background update check")
+    sub.add_parser("background-check")
 
-    p_notify = sub.add_parser("notify-wait", help="Show clickable desktop notification and wait for action")
+    p_notify = sub.add_parser("notify-wait")
     p_notify.add_argument("--mode", choices=["app", "ide", "all"], required=True)
     p_notify.add_argument("--summary", required=True)
     p_notify.add_argument("--body", required=True)
     p_notify.add_argument("--icon", required=True)
     p_notify.add_argument("--timeout", type=int, default=NOTIFY_TIMEOUT_SECONDS)
 
-    p_launch = sub.add_parser("launch-update", help="Launch interactive update inside a terminal emulator")
+    p_launch = sub.add_parser("launch-update")
     p_launch.add_argument("--mode", choices=["app", "ide", "agent", "all"], default="all")
 
-    p_timer = sub.add_parser("timer", help="Manage the systemd user update timer")
-    p_timer.add_argument("action", choices=["enable", "disable", "status"])
+    p_timer = sub.add_parser("timer", help="Manage the background update timer")
+    p_timer.add_argument("action", choices=["enable", "disable", "status"], help="Timer action: enable, disable, or status")
 
-    p_config = sub.add_parser("config", help="View or update antigravity-update configuration")
-    p_config.add_argument("--auto-update", choices=["on", "off"], default=None)
-    p_config.add_argument("--show", action="store_true")
+    p_config = sub.add_parser("config", help="View or change configuration")
+    p_config.add_argument("--auto-update", choices=["on", "off"], default=None, help="Enable or disable automatic updates")
+    p_config.add_argument("--show", action="store_true", help="Print current configuration as JSON")
 
     return parser
 

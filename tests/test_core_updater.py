@@ -1068,6 +1068,80 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
         self.assertNotIn(cli.IDE_RELEASES_URL, seen)
 
+    def test_top_level_help_lists_public_subcommands_and_hides_internal_plumbing(self) -> None:
+        help_text = cli.build_parser().format_help()
+        for cmd in ("install", "update", "check", "status", "self-update", "uninstall", "timer", "config"):
+            self.assertIn(cmd, help_text)
+        for hidden in ("background-check", "notify-wait", "launch-update"):
+            self.assertNotIn(hidden, help_text)
+        self.assertNotIn("(Hub)", help_text)
+
+    def test_hidden_subcommands_remain_callable(self) -> None:
+        parser = cli.build_parser()
+
+        bg_args = parser.parse_args(["background-check"])
+        self.assertEqual(bg_args.command, "background-check")
+
+        notify_args = parser.parse_args(
+            [
+                "notify-wait",
+                "--mode",
+                "app",
+                "--summary",
+                "Update available",
+                "--body",
+                "2.36.0",
+                "--icon",
+                "/tmp/icon.png",
+                "--timeout",
+                "30",
+            ]
+        )
+        self.assertEqual(notify_args.command, "notify-wait")
+        self.assertEqual(notify_args.mode, "app")
+        self.assertEqual(notify_args.timeout, 30)
+
+        launch_args = parser.parse_args(["launch-update", "--mode", "ide"])
+        self.assertEqual(launch_args.command, "launch-update")
+        self.assertEqual(launch_args.mode, "ide")
+
+    def test_public_subcommand_help_documents_flags_and_consistent_naming(self) -> None:
+        parser = cli.build_parser()
+        subparsers_action = next(
+            action for action in parser._actions if isinstance(action, cli.argparse._SubParsersAction)
+        )
+        expected_flags = {
+            "install": ["--mode", "--user", "--url", "--dry-run", "--yes", "--force", "--defer-if-running", "--no-timer"],
+            "update": ["--mode", "--dry-run", "--yes", "--force", "--defer-if-running"],
+            "check": ["--mode", "--json"],
+            "status": [],
+            "self-update": ["--dry-run", "--force"],
+            "uninstall": ["--app", "--agent", "--ide", "--both", "--user", "--self", "--purge", "--dry-run", "--yes"],
+            "timer": ["action"],
+            "config": ["--auto-update", "--show"],
+        }
+        for cmd, flags in expected_flags.items():
+            subparser = subparsers_action.choices[cmd]
+            sub_help = subparser.format_help()
+            self.assertNotIn("(Hub)", sub_help)
+            for flag in flags:
+                self.assertIn(flag, sub_help)
+            for action in subparser._actions:
+                if action.dest == "help":
+                    continue
+                self.assertTrue(action.help, f"{cmd} flag {action.option_strings or action.dest} missing help text")
+
+    def test_prompt_install_mode_copy_and_choices(self) -> None:
+        out_app = io.StringIO()
+        self.assertEqual(cli._prompt_install_mode(lambda _p: "1", out_app), "app")
+        prompt_text = out_app.getvalue()
+        self.assertIn("1) Antigravity 2.0", prompt_text)
+        self.assertIn("2) Antigravity IDE", prompt_text)
+        self.assertNotIn("(Hub", prompt_text)
+
+        out_ide = io.StringIO()
+        self.assertEqual(cli._prompt_install_mode(lambda _p: "2", out_ide), "ide")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,23 +117,29 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
         self.assertEqual(recorded, [])
 
     def test_interactive_menu_choices_and_invalid_input(self) -> None:
-        # Choice 1 -> IDE only
+        # Choice 1 -> App only
         self._seed_variant("app")
         self._seed_variant("ide")
+        out1 = io.StringIO()
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc1 = cli.main(
                 ["uninstall"],
                 paths=self.paths,
                 is_tty=True,
                 input_fn=lambda _p: "1",
-                out=io.StringIO(),
+                out=out1,
             )
         self.assertEqual(rc1, 0)
-        self.assertFalse(self.paths.variant_root("ide").exists())
-        self.assertTrue(self.paths.variant_root("app").is_dir())
+        self.assertFalse(self.paths.variant_root("app").exists())
+        self.assertTrue(self.paths.variant_root("ide").is_dir())
+        menu_text = out1.getvalue()
+        self.assertIn("1) Antigravity 2.0", menu_text)
+        self.assertIn("2) Antigravity IDE", menu_text)
+        self.assertIn("3) Both", menu_text)
+        self.assertNotIn("(Hub)", menu_text)
 
-        # Choice 2 -> App only
-        self._seed_variant("ide")
+        # Choice 2 -> IDE only
+        self._seed_variant("app")
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc2 = cli.main(
                 ["uninstall"],
@@ -143,11 +149,11 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 out=io.StringIO(),
             )
         self.assertEqual(rc2, 0)
-        self.assertFalse(self.paths.variant_root("app").exists())
-        self.assertTrue(self.paths.variant_root("ide").is_dir())
+        self.assertFalse(self.paths.variant_root("ide").exists())
+        self.assertTrue(self.paths.variant_root("app").is_dir())
 
         # Choice 3 -> Both
-        self._seed_variant("app")
+        self._seed_variant("ide")
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc3 = cli.main(
                 ["uninstall"],

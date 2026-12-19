@@ -743,11 +743,7 @@ def _is_managed_legacy_bin_link(link_path: Path, variant_key: str, paths: Paths)
     if not link_path.is_symlink():
         return False
     try:
-        raw_target = os.readlink(link_path)
-        target = Path(raw_target)
-        if not target.is_absolute():
-            target = link_path.parent / target
-        resolved_target = target.resolve(strict=False)
+        resolved_target = (link_path.parent / os.readlink(link_path)).resolve(strict=False)
         managed_roots = (
             root.resolve(strict=False)
             for root in (paths.variant_root(variant_key), *paths.legacy_user_dirs(variant_key))

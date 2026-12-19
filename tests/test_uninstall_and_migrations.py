@@ -851,7 +851,7 @@ class TestAntigravityAppMigrationAndGuards(BaseMigrationTestCase):
                 out=out,
             )
         self.assertEqual(rc, 0)
-        self.assertFalse(old_link.exists() or old_link.is_symlink())
+        self.assertFalse(cli._path_exists(old_link))
         self.assertFalse(old_desktop.exists())
         self.assertFalse(stale_two.exists())
         self.assertEqual(
@@ -916,8 +916,7 @@ class TestAntigravityAppMigrationAndGuards(BaseMigrationTestCase):
         ]
         for target in unsafe_targets:
             with self.subTest(target=target):
-                if old_link.is_symlink():
-                    old_link.unlink()
+                old_link.unlink(missing_ok=True)
                 os.symlink(target, old_link)
                 self.assertEqual(cli._find_legacy_user_bin_links("app", self.paths), [])
         old_link.unlink()
@@ -1000,13 +999,13 @@ class TestAntigravityAppMigrationAndGuards(BaseMigrationTestCase):
         self.assertEqual(rc_dry, 0)
         for p in (self.paths.bin_link("app"), old_link, old_desktop, stale_two, dup_legacy):
             self.assertIn(f"[dry-run] Would remove {p}.", dry_out.getvalue())
-            self.assertTrue(p.exists() or p.is_symlink())
+            self.assertTrue(cli._path_exists(p))
 
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc = cli.main(["uninstall", "--app", "--user"], paths=self.paths, is_tty=False, out=io.StringIO())
         self.assertEqual(rc, 0)
         for p in (self.paths.bin_link("app"), old_link, self.paths.desktop_path("app"), old_desktop, stale_two, dup_legacy):
-            self.assertFalse(p.exists() or p.is_symlink())
+            self.assertFalse(cli._path_exists(p))
         self.assertTrue(sys_v1.is_file())
 
         # Unmanaged launcher and v1.x user desktop survive uninstall

@@ -101,11 +101,12 @@ def smoke_test_variant(
             urlopen=urlopen,
         )
         bundle_dir = cli.extract_tarball(archive_path, extract_dir)
+        binary_path = cli.resolve_archive_binary(cli.VARIANTS[variant], bundle_dir)
         icon_bytes = cli.extract_icon(variant, bundle_dir)
 
     return (
         f"version={info_x64.version} sha256={digest[:12]}... "
-        f"icon={len(icon_bytes)}B aarch64=HTTP {arm64_status}"
+        f"binary={binary_path.name} icon={len(icon_bytes)}B aarch64=HTTP {arm64_status}"
     )
 
 

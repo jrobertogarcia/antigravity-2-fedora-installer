@@ -64,7 +64,7 @@ def build_asar(files_tree: dict, payloads: bytes) -> bytes:
 
 def build_hub_tarball(
     *,
-    binary_name: str = "antigravity",
+    binary_name: str = "antigravity-app",
     icon_bytes: bytes = FAKE_PNG,
     nested_icon: bool = False,
 ) -> bytes:
@@ -506,9 +506,9 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertTrue(v1_dir.is_dir())
         self.assertEqual(self.paths.current_link("app").resolve(), v1_dir.resolve())
         self.assertEqual(
-            self.paths.bin_link("app").resolve(), (v1_dir / "antigravity").resolve()
+            self.paths.bin_link("app").resolve(), (v1_dir / "antigravity-app").resolve()
         )
-        self.assertTrue(os.access(v1_dir / "antigravity", os.X_OK))
+        self.assertTrue(os.access(v1_dir / "antigravity-app", os.X_OK))
 
         # Mid-way failure preserves v1
         rel_bad = json.dumps({"version": "2.36.0", "execution_id": "2"}).encode()
@@ -540,6 +540,80 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         v2_dir = self.paths.versions_dir("app") / "2.36.0"
         self.assertEqual(self.paths.current_link("app").resolve(), v2_dir.resolve())
         self.assertFalse(v1_dir.exists())
+
+    def test_app_archive_binary_resolution_and_fallback_url_install(self) -> None:
+        variant = cli.VARIANTS["app"]
+
+        both_dir = self.root / "both"
+        both_dir.mkdir()
+        (both_dir / "antigravity").write_bytes(b"old")
+        (both_dir / "antigravity-app").write_bytes(b"new")
+        self.assertEqual(
+            cli.resolve_archive_binary(variant, both_dir), both_dir / "antigravity-app"
+        )
+
+        dir_only = self.root / "dir_only"
+        (dir_only / "antigravity-app").mkdir(parents=True)
+        with self.assertRaises(cli.UpdaterError) as ctx_dir:
+            cli.resolve_archive_binary(variant, dir_only)
+        self.assertIn("antigravity-app", str(ctx_dir.exception))
+        self.assertIn("antigravity", str(ctx_dir.exception))
+
+        empty_dir = self.root / "empty"
+        empty_dir.mkdir()
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_archive_binary(variant, empty_dir)
+
+        legacy_tar = build_hub_tarball(binary_name="antigravity")
+        custom_url = "https://example.com/antigravity-hub/2.41.3-1/linux-x64/Antigravity.tar.gz"
+        urlopen_legacy, _ = make_router(
+            {custom_url: (legacy_tar, {"Content-Length": str(len(legacy_tar))})}
+        )
+        out = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.install_or_update_variant(
+                "app",
+                self.paths,
+                custom_url=custom_url,
+                urlopen=urlopen_legacy,
+                disk_usage=self.ok_disk,
+                env={"PATH": "/usr/bin:/bin"},
+                out=out,
+            )
+        self.assertEqual(rc, 0)
+        legacy_bin = self.paths.versions_dir("app") / "2.41.3" / "antigravity"
+        self.assertEqual(
+            os.readlink(self.paths.bin_link("app")),
+            str(self.paths.current_link("app") / "antigravity"),
+        )
+        self.assertEqual(self.paths.bin_link("app").resolve(), legacy_bin.resolve())
+        self.assertTrue(os.access(legacy_bin, os.X_OK))
+        self.assertIn("launch 'antigravity-app'", out.getvalue())
+
+    def test_app_extracts_for_x86_64_and_aarch64(self) -> None:
+        tarball = build_hub_tarball(binary_name="antigravity-app")
+        for arch, tar_arch, version in (
+            ("x86_64", "linux-x64", "2.42.0"),
+            ("aarch64", "linux-arm", "2.42.1"),
+        ):
+            rel = json.dumps({"version": version, "execution_id": "10"}).encode()
+            url = f"{cli.HUB_DOWNLOAD_BASE}/{version}-10/{tar_arch}/Antigravity.tar.gz"
+            urlopen, _ = make_router({cli.HUB_RELEASES_URL: (rel, None), url: (tarball, {"Content-Length": str(len(tarball))})})
+            with mock.patch.object(cli, "_refresh_desktop_caches"):
+                rc = cli.install_or_update_variant(
+                    "app",
+                    self.paths,
+                    machine=arch,
+                    urlopen=urlopen,
+                    disk_usage=self.ok_disk,
+                    out=io.StringIO(),
+                )
+            self.assertEqual(rc, 0)
+            installed_bin = self.paths.versions_dir("app") / version / "antigravity-app"
+            self.assertTrue(installed_bin.is_file())
+            self.assertTrue(os.access(installed_bin, os.X_OK))
+            self.assertEqual(self.paths.bin_link("app").name, "antigravity-app")
+            self.assertEqual(self.paths.bin_link("app").resolve(), installed_bin.resolve())
 
     def test_file_lock_blocks_concurrent_holder_and_succeeds_after_release(self) -> None:
         with cli.FileLock(self.paths.lock_path):
@@ -705,7 +779,7 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
     def test_desktop_entry_content_and_v1_coexistence(self) -> None:
         # User legacy v1.x desktop + stale -2.desktop
         self.paths.applications_dir.mkdir(parents=True)
-        user_legacy = self.paths.desktop_path("app")
+        user_legacy = self.paths.applications_dir / "antigravity.desktop"
         user_legacy.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/bin\n", encoding="utf-8")
         stale = self.paths.applications_dir / "antigravity-2.desktop"
         stale.write_text("stale", encoding="utf-8")
@@ -718,21 +792,34 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
             repo_app = cli.write_desktop_integration("app", self.paths)
             repo_ide = cli.write_desktop_integration("ide", self.paths)
 
-        self.assertTrue(repo_app)
+        self.assertFalse(repo_app)
         self.assertTrue(repo_ide)
         self.assertFalse(stale.exists())
-        self.assertTrue((self.paths.applications_dir / "antigravity-legacy.desktop").is_file())
+        self.assertTrue(user_legacy.is_file())
+        self.assertFalse((self.paths.applications_dir / "antigravity-legacy.desktop").exists())
         self.assertTrue((self.paths.applications_dir / "antigravity-ide-legacy.desktop").is_file())
 
-        app_desktop = self.paths.desktop_path("app").read_text(encoding="utf-8")
-        self.assertIn("StartupWMClass=Antigravity", app_desktop)
+        app_desktop_path = self.paths.desktop_path("app")
+        self.assertEqual(app_desktop_path.name, "antigravity-app.desktop")
+        app_desktop = app_desktop_path.read_text(encoding="utf-8")
+        self.assertIn("StartupWMClass=antigravity-app", app_desktop)
+        self.assertIn(f"Exec={self.paths.bin_link('app')} {cli.WAYLAND_FLAGS} %U\n", app_desktop)
+        self.assertIn(
+            "MimeType=application/x-antigravity-workspace;x-scheme-handler/antigravity;\n",
+            app_desktop,
+        )
         self.assertIn("Icon=antigravity", app_desktop)
         self.assertIn(cli.WAYLAND_FLAGS, app_desktop)
-        self.assertIn("Actions=new-empty-window;", app_desktop)
+        self.assertIn("Actions=new-empty-window;check-updates;", app_desktop)
+        self.assertIn("[Desktop Action new-empty-window]", app_desktop)
+        self.assertIn(f"{cli.WAYLAND_FLAGS} --new-window %F\n", app_desktop)
+        self.assertIn("[Desktop Action check-updates]", app_desktop)
 
         ide_desktop = self.paths.desktop_path("ide").read_text(encoding="utf-8")
         self.assertIn("StartupWMClass=antigravity-ide", ide_desktop)
         self.assertIn("Icon=antigravity-ide", ide_desktop)
+        self.assertIn(f"Exec={self.paths.bin_link('ide')} {cli.WAYLAND_FLAGS} %F\n", ide_desktop)
+        self.assertIn("MimeType=application/x-antigravity-workspace;\n", ide_desktop)
 
     def test_path_contains_bin_dir_normalizes_trailing_slashes(self) -> None:
         bin_str = str(self.paths.bin_dir)
@@ -758,16 +845,16 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
 class TestSelfUpdate(BaseUpdaterTestCase):
     def test_self_update_success_and_atomic_chmod(self) -> None:
         target = self.root / "antigravity-update"
-        target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
-        new_script = b"#!/usr/bin/env python3\nVERSION = '0.2.0'\nprint('ok')\n"
+        target.write_text(f"#!/usr/bin/env python3\nVERSION = '{cli.VERSION}'\n", encoding="utf-8")
+        new_script = b"#!/usr/bin/env python3\nVERSION = '0.3.0'\nprint('ok')\n"
         new_sha = hashlib.sha256(new_script).hexdigest()
 
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v0.3.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v0.3.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v0.3.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -795,15 +882,15 @@ class TestSelfUpdate(BaseUpdaterTestCase):
 
     def test_self_update_rejects_bad_sha_missing_entry_and_syntax_error(self) -> None:
         target = self.root / "antigravity-update"
-        original = b"#!/usr/bin/env python3\nVERSION = '0.1.0'\n"
+        original = f"#!/usr/bin/env python3\nVERSION = '{cli.VERSION}'\n".encode("utf-8")
         target.write_bytes(original)
 
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v0.3.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v0.3.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v0.3.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -1011,7 +1098,7 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         ver_dir = self._seed_installed_variant("app", "2.36.0")
         pdir = self.proc_root / "4242"
         pdir.mkdir(parents=True)
-        os.symlink(str(ver_dir / "antigravity"), pdir / "exe")
+        os.symlink(str(ver_dir / "antigravity-app"), pdir / "exe")
 
         out = io.StringIO()
         rc = cli.main(["status"], paths=self.paths, out=out)
@@ -1067,6 +1154,47 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
         self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
         self.assertNotIn(cli.IDE_RELEASES_URL, seen)
+
+    def test_main_update_mode_all_continues_after_app_failure(self) -> None:
+        self._seed_installed_variant("app", "2.41.3")
+        self._seed_installed_variant("ide", "2.9.0")
+
+        bad_app_tar = build_hub_tarball(binary_name="renamed-bin")
+        hub_rel = json.dumps({"version": "2.42.0", "execution_id": "1"}).encode()
+        hub_url = f"{cli.HUB_DOWNLOAD_BASE}/2.42.0-1/linux-x64/Antigravity.tar.gz"
+
+        ide_tar = build_ide_tarball()
+        ide_sha = hashlib.sha256(ide_tar).hexdigest()
+        ide_rel = json.dumps({"version": "2.10.0", "execution_id": "2"}).encode()
+        ide_dl_url = "https://storage.googleapis.com/antigravity-public/ide/2.10.0/linux-x64/Antigravity%20IDE.tar.gz"
+        ide_api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        ide_api = json.dumps({"sha256hash": ide_sha, "url": ide_dl_url}).encode()
+
+        urlopen, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (hub_rel, None),
+                hub_url: (bad_app_tar, {"Content-Length": str(len(bad_app_tar))}),
+                cli.IDE_RELEASES_URL: (ide_rel, None),
+                ide_api_url: (ide_api, None),
+                ide_dl_url: (ide_tar, {"Content-Length": str(len(ide_tar))}),
+            }
+        )
+        err = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.main(
+                ["update", "--mode", "all"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                is_tty=False,
+                out=io.StringIO(),
+                err=err,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("Error updating Antigravity 2.0:", err.getvalue())
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.41.3")
+        self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.10.0")
 
     def test_top_level_help_lists_public_subcommands_and_hides_internal_plumbing(self) -> None:
         help_text = cli.build_parser().format_help()

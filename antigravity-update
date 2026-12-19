@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_REPO = "jrobertogarcia/antigravity-2-fedora-installer"
 
 WAYLAND_FLAGS = (
@@ -92,19 +92,27 @@ class VariantSpec:
     comment: str
     rpm_name: str
     legacy_dir_names: tuple[str, ...]
+    legacy_binary_names: tuple[str, ...] = ()
+    legacy_short_names: tuple[str, ...] = ()
+    exec_arg: str = "%F"
+    mime_type: str = "application/x-antigravity-workspace;"
 
 
 VARIANTS: dict[str, VariantSpec] = {
     "app": VariantSpec(
         key="app",
-        short_name="antigravity",
+        short_name="antigravity-app",
         pretty_name="Antigravity 2.0",
-        binary_name="antigravity",
+        binary_name="antigravity-app",
         icon_name="antigravity",
-        wm_class="Antigravity",
+        wm_class="antigravity-app",
         comment="Experience liftoff",
         rpm_name="antigravity2",
         legacy_dir_names=("antigravity-Linux", "Antigravity-Linux", "Antigravity-x64"),
+        legacy_binary_names=("antigravity",),
+        legacy_short_names=("antigravity",),
+        exec_arg="%U",
+        mime_type="application/x-antigravity-workspace;x-scheme-handler/antigravity;",
     ),
     "ide": VariantSpec(
         key="ide",
@@ -721,6 +729,79 @@ def _file_contains_legacy_marker(path: Path) -> bool:
         return False
 
 
+def resolve_archive_binary(variant: VariantSpec, extracted_dir: Path) -> Path:
+    candidates = (variant.binary_name, *variant.legacy_binary_names)
+    for name in candidates:
+        candidate = extracted_dir / name
+        if candidate.is_file():
+            return candidate
+    tried = ", ".join(repr(name) for name in candidates)
+    raise UpdaterError(f"Expected binary ({tried}) not found in extracted archive")
+
+
+def _is_managed_legacy_bin_link(link_path: Path, variant_key: str, paths: Paths) -> bool:
+    if not link_path.is_symlink():
+        return False
+    try:
+        raw_target = os.readlink(link_path)
+        target = Path(raw_target)
+        if not target.is_absolute():
+            target = link_path.parent / target
+        resolved_target = target.resolve(strict=False)
+        managed_roots = (
+            root.resolve(strict=False)
+            for root in (paths.variant_root(variant_key), *paths.legacy_user_dirs(variant_key))
+        )
+        return any(
+            resolved_target != root and resolved_target.is_relative_to(root)
+            for root in managed_roots
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _find_legacy_user_bin_links(variant_key: str, paths: Paths) -> list[Path]:
+    return [
+        link_path
+        for name in VARIANTS[variant_key].legacy_binary_names
+        if _is_managed_legacy_bin_link(link_path := paths.bin_dir / name, variant_key, paths)
+    ]
+
+
+def _cleanup_legacy_user_bin_links(variant_key: str, paths: Paths) -> list[Path]:
+    removed = _find_legacy_user_bin_links(variant_key, paths)
+    for link_path in removed:
+        link_path.unlink(missing_ok=True)
+    return removed
+
+
+def _find_legacy_user_desktops_to_remove(variant_key: str, paths: Paths) -> list[Path]:
+    found: list[Path] = []
+    for legacy_short in VARIANTS[variant_key].legacy_short_names:
+        stale_two = paths.applications_dir / f"{legacy_short}-2.desktop"
+        if _path_exists(stale_two) and not stale_two.is_dir():
+            found.append(stale_two)
+
+        old_desktop = paths.applications_dir / f"{legacy_short}.desktop"
+        if (
+            _path_exists(old_desktop)
+            and not old_desktop.is_dir()
+            and not _file_contains_legacy_marker(old_desktop)
+        ):
+            found.append(old_desktop)
+
+        sys_legacy = paths.system_applications_dir / f"{legacy_short}.desktop"
+        user_legacy_copy = paths.applications_dir / f"{legacy_short}-legacy.desktop"
+        if (
+            sys_legacy.is_file()
+            and user_legacy_copy.is_file()
+            and _file_contains_legacy_marker(sys_legacy)
+            and _file_contains_legacy_marker(user_legacy_copy)
+        ):
+            found.append(user_legacy_copy)
+    return found
+
+
 def preserve_legacy_desktop(variant_key: str, paths: Paths) -> bool:
     short = VARIANTS[variant_key].short_name
     local_desktop = paths.desktop_path(variant_key)
@@ -757,11 +838,11 @@ def render_desktop_entry(
         f"Name={variant.pretty_name}\n"
         f"Comment={variant.comment}\n"
         "GenericName=Text Editor\n"
-        f"Exec={bin_path} {WAYLAND_FLAGS} %F\n"
+        f"Exec={bin_path} {WAYLAND_FLAGS} {variant.exec_arg}\n"
         f"Icon={variant.icon_name}\n"
         "Terminal=false\n"
         "Categories=Development;IDE;TextEditor;\n"
-        "MimeType=application/x-antigravity-workspace;\n"
+        f"MimeType={variant.mime_type}\n"
         "StartupNotify=true\n"
         f"StartupWMClass={variant.wm_class}\n"
         "Actions=new-empty-window;check-updates;\n"
@@ -802,6 +883,8 @@ def write_desktop_integration(variant_key: str, paths: Paths) -> bool:
     content = render_desktop_entry(variant, paths.bin_link(variant_key), cli_path=paths.cli_bin_path)
     atomic_write_bytes(desktop_file, content.encode("utf-8"), mode=0o644)
     os.utime(desktop_file, None)
+    for stale_desktop in _find_legacy_user_desktops_to_remove(variant_key, paths):
+        stale_desktop.unlink(missing_ok=True)
     _refresh_desktop_caches(paths)
     return repositioned
 
@@ -900,13 +983,14 @@ def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[
         variant = VARIANTS[key]
         for opt_dir in paths.legacy_opt_dirs(key):
             add_if_exists(opt_dir)
-        add_if_exists(paths.system_bin_dir / variant.binary_name)
+        for bin_name in (variant.binary_name, *variant.legacy_binary_names):
+            add_if_exists(paths.system_bin_dir / bin_name)
 
-        sys_desktop = paths.system_applications_dir / f"{variant.short_name}.desktop"
-        if not _file_contains_legacy_marker(sys_desktop):
-            add_if_exists(sys_desktop)
-
-        add_if_exists(paths.system_applications_dir / f"{variant.short_name}-2.desktop")
+        for short_name in (variant.short_name, *variant.legacy_short_names):
+            sys_desktop = paths.system_applications_dir / f"{short_name}.desktop"
+            if not _file_contains_legacy_marker(sys_desktop):
+                add_if_exists(sys_desktop)
+            add_if_exists(paths.system_applications_dir / f"{short_name}-2.desktop")
         if key == "app":
             url_handler = paths.system_applications_dir / "antigravity-url-handler.desktop"
             if not _file_contains_legacy_marker(url_handler):
@@ -1188,6 +1272,8 @@ def _swap_versioned_bundle(
     version: str,
     extracted_dir: Path,
     paths: Paths,
+    *,
+    binary_name: str | None = None,
 ) -> None:
     variant = VARIANTS[variant_key]
     versions_dir = paths.versions_dir(variant_key)
@@ -1203,7 +1289,7 @@ def _swap_versioned_bundle(
         os.rename(extracted_dir, target_dir)
         atomic_symlink(Path("versions") / version, paths.current_link(variant_key))
         atomic_symlink(
-            paths.current_link(variant_key) / variant.binary_name,
+            paths.current_link(variant_key) / (binary_name or variant.binary_name),
             paths.bin_link(variant_key),
         )
     except Exception:
@@ -1270,6 +1356,13 @@ def install_or_update_variant(
         for legacy_dir in paths.legacy_user_dirs(variant_key):
             if _path_exists(legacy_dir):
                 print(f"[dry-run] Would remove legacy user directory {legacy_dir}.", file=stream)
+        for old_link in _find_legacy_user_bin_links(variant_key, paths):
+            print(
+                f"[dry-run] Would migrate CLI launcher {old_link} -> {paths.bin_link(variant_key)}.",
+                file=stream,
+            )
+        for old_desktop in _find_legacy_user_desktops_to_remove(variant_key, paths):
+            print(f"[dry-run] Would remove legacy desktop entry {old_desktop}.", file=stream)
         _run_legacy_migrations(
             variant_key,
             paths,
@@ -1311,11 +1404,7 @@ def install_or_update_variant(
         )
 
         extracted_dir = extract_tarball(archive_path, staging_run / "extract")
-        binary_path = extracted_dir / variant.binary_name
-        if not binary_path.is_file():
-            raise UpdaterError(
-                f"Expected binary {variant.binary_name!r} not found in extracted archive"
-            )
+        binary_path = resolve_archive_binary(variant, extracted_dir)
         current_mode = binary_path.stat().st_mode
         os.chmod(binary_path, current_mode | 0o111)
         (extracted_dir / "version.txt").write_text(f"{release.version}\n", encoding="utf-8")
@@ -1332,9 +1421,16 @@ def install_or_update_variant(
             out=stream,
         ):
             return 0
-        _swap_versioned_bundle(variant_key, release.version, extracted_dir, paths)
+        _swap_versioned_bundle(
+            variant_key,
+            release.version,
+            extracted_dir,
+            paths,
+            binary_name=binary_path.name,
+        )
         atomic_write_bytes(paths.icon_path(variant_key), icon_bytes, mode=0o644)
         repositioned = write_desktop_integration(variant_key, paths)
+        migrated_bin_links = _cleanup_legacy_user_bin_links(variant_key, paths)
         _prune_old_versions(paths.versions_dir(variant_key), keep_name=release.version)
     finally:
         shutil.rmtree(staging_run, ignore_errors=True)
@@ -1342,6 +1438,8 @@ def install_or_update_variant(
     _clear_notified_variant(variant_key, paths)
     removed_legacy_dirs = _cleanup_legacy_user_dirs(variant_key, paths)
     print(f"Installed {variant.pretty_name} {release.version}.", file=stream)
+    for old_link in migrated_bin_links:
+        print(f"Migrated CLI launcher: {old_link} -> {paths.bin_link(variant_key)}.", file=stream)
     for legacy_dir in removed_legacy_dirs:
         print(f"Removed legacy user directory {legacy_dir}.", file=stream)
     if repositioned:
@@ -2064,23 +2162,35 @@ def _collect_uninstall_user_paths(
     include_shared_pixmap: bool,
 ) -> list[Path]:
     user_candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        if path not in seen:
+            seen.add(path)
+            user_candidates.append(path)
+
     for key in targets:
         variant = VARIANTS[key]
-        user_candidates.append(paths.variant_root(key))
-        user_candidates.extend(paths.legacy_user_dirs(key))
-        user_candidates.append(paths.bin_link(key))
-        user_candidates.append(paths.icon_path(key))
+        add(paths.variant_root(key))
+        for legacy_dir in paths.legacy_user_dirs(key):
+            add(legacy_dir)
+        add(paths.bin_link(key))
+        for legacy_link in _find_legacy_user_bin_links(key, paths):
+            add(legacy_link)
+        add(paths.icon_path(key))
 
         desktop = paths.desktop_path(key)
         if not _file_contains_legacy_marker(desktop):
-            user_candidates.append(desktop)
+            add(desktop)
 
-        user_candidates.append(paths.applications_dir / f"{variant.short_name}-2.desktop")
+        add(paths.applications_dir / f"{variant.short_name}-2.desktop")
+        for legacy_desktop in _find_legacy_user_desktops_to_remove(key, paths):
+            add(legacy_desktop)
         if variant.icon_name != "antigravity":
-            user_candidates.append(paths.pixmaps_dir / f"{variant.icon_name}.png")
+            add(paths.pixmaps_dir / f"{variant.icon_name}.png")
 
     if include_shared_pixmap:
-        user_candidates.append(paths.pixmaps_dir / "antigravity.png")
+        add(paths.pixmaps_dir / "antigravity.png")
     return user_candidates
 
 
@@ -2408,26 +2518,39 @@ def main(
             else:
                 targets = [normalize_variant(args.mode)]
 
+            failures = 0
             lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
             with lock_ctx:
                 for key in targets:
-                    install_or_update_variant(
-                        key,
-                        resolved_paths,
-                        dry_run=args.dry_run,
-                        assume_yes=args.yes,
-                        force=args.force,
-                        defer_if_running=args.defer_if_running,
-                        machine=machine,
-                        urlopen=urlopen,
-                        disk_usage=disk_usage,
-                        env=env_map,
-                        is_tty=tty,
-                        input_fn=input_fn,
-                        run_cmd=run_cmd,
-                        out=stdout,
-                    )
-            return 0
+                    try:
+                        rc = install_or_update_variant(
+                            key,
+                            resolved_paths,
+                            dry_run=args.dry_run,
+                            assume_yes=args.yes,
+                            force=args.force,
+                            defer_if_running=args.defer_if_running,
+                            machine=machine,
+                            urlopen=urlopen,
+                            disk_usage=disk_usage,
+                            env=env_map,
+                            is_tty=tty,
+                            input_fn=input_fn,
+                            run_cmd=run_cmd,
+                            out=stdout,
+                        )
+                    except UpdaterError as exc:
+                        if len(targets) == 1:
+                            raise
+                        failures += 1
+                        print(
+                            f"Error updating {VARIANTS[key].pretty_name}: {exc}",
+                            file=stderr,
+                        )
+                    else:
+                        if rc != 0:
+                            failures += 1
+            return 1 if failures else 0
 
         if args.command == "uninstall":
             targets = _resolve_uninstall_targets(args, is_tty=tty, input_fn=input_fn, out=stdout)

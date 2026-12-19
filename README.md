@@ -23,7 +23,7 @@ Or from a local clone:
 
 Run `./install.sh --help` or `antigravity-update install --help` for all options.
 
-Apps install under `~/.local/share/antigravity-2/` with launchers at `~/.local/bin/antigravity` and `~/.local/bin/antigravity-ide`. Make sure `~/.local/bin` is on your `PATH`.
+Apps install under `~/.local/share/antigravity-2/` with launchers at `~/.local/bin/antigravity-app` and `~/.local/bin/antigravity-ide`. Make sure `~/.local/bin` is on your `PATH`.
 
 ## Updating
 

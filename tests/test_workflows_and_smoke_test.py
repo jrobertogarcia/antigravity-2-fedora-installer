@@ -210,7 +210,7 @@ class TestReleaseChecksumRoundTrip(unittest.TestCase):
 
 class TestUpstreamSmokeTestScript(unittest.TestCase):
     def setUp(self) -> None:
-        self.hub_tarball = build_hub_tarball(nested_icon=True)
+        self.hub_tarball = build_hub_tarball(binary_name="antigravity-app", nested_icon=True)
         self.ide_tarball = build_ide_tarball()
         self.ide_sha256 = hashlib.sha256(self.ide_tarball).hexdigest()
 
@@ -318,7 +318,9 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
 
         self.assertEqual(rc, 0, output)
         self.assertIn("[PASS] app:", output)
+        self.assertIn("binary=antigravity-app", output)
         self.assertIn("[PASS] ide:", output)
+        self.assertIn("binary=antigravity-ide", output)
         self.assertIn(("HEAD", self.hub_arm64_url, None), calls)
         self.assertIn(("HEAD", self.ide_arm64_url, None), calls)
         self.assertIn(("GET", self.hub_x64_url, None), calls)
@@ -384,6 +386,38 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] app:", output)
         self.assertIn("404", output)
+
+    def test_hub_fallback_binary_passes(self) -> None:
+        self.hub_tarball = build_hub_tarball(binary_name="antigravity", nested_icon=True)
+        urlopen, _ = self._make_mock_urlopen()
+        buf = io.StringIO()
+
+        rc = smoke_test.main(["--variant", "app"], urlopen=urlopen, out=buf, cli=cli)
+        output = buf.getvalue()
+
+        self.assertEqual(rc, 0, output)
+        self.assertIn("[PASS] app:", output)
+        self.assertIn("binary=antigravity", output)
+
+    def test_missing_expected_binary_fails(self) -> None:
+        self.hub_tarball = build_hub_tarball(binary_name="renamed-bin", nested_icon=True)
+        urlopen, _ = self._make_mock_urlopen()
+        buf = io.StringIO()
+        rc_app = smoke_test.main(["--variant", "app"], urlopen=urlopen, out=buf, cli=cli)
+        output_app = buf.getvalue()
+        self.assertEqual(rc_app, 1)
+        self.assertIn("[FAIL] app:", output_app)
+        self.assertIn("Expected binary", output_app)
+
+        self.ide_tarball = build_ide_tarball(binary_name="renamed-ide")
+        self.ide_sha256 = hashlib.sha256(self.ide_tarball).hexdigest()
+        urlopen_ide, _ = self._make_mock_urlopen()
+        buf_ide = io.StringIO()
+        rc_ide = smoke_test.main(["--variant", "ide"], urlopen=urlopen_ide, out=buf_ide, cli=cli)
+        output_ide = buf_ide.getvalue()
+        self.assertEqual(rc_ide, 1)
+        self.assertIn("[FAIL] ide:", output_ide)
+        self.assertIn("Expected binary", output_ide)
 
     def test_read_only_workspace_guarantee(self) -> None:
         before = subprocess.run(

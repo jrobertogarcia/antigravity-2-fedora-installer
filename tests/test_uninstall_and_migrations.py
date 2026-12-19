@@ -202,7 +202,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
         self._seed_variant("app")
         pdir = self.proc_root / "777"
         pdir.mkdir()
-        os.symlink(str(self.paths.variant_root("app") / "versions" / "2.36.0" / "antigravity"), pdir / "exe")
+        os.symlink(str(self.paths.variant_root("app") / "versions" / "2.36.0" / "antigravity-app"), pdir / "exe")
 
         out = io.StringIO()
         with mock.patch.object(os, "kill") as mock_kill:
@@ -263,8 +263,10 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
         sys_legacy.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
 
         self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
-        v1_user = self.paths.desktop_path("app")
+        v1_user = self.paths.applications_dir / "antigravity.desktop"
         v1_user.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        v1_user_new = self.paths.desktop_path("app")
+        v1_user_new.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
 
         found = cli.find_legacy_system_paths(["app"], self.paths)
         self.assertNotIn(v1_sys, found)
@@ -274,6 +276,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             cli.uninstall_variants(["app"], self.paths, user_only=True, is_tty=False, out=io.StringIO())
         self.assertTrue(v1_user.is_file())
+        self.assertTrue(v1_user_new.is_file())
 
     def test_legacy_opt_non_tty_never_runs_sudo_even_with_yes(self) -> None:
         self._seed_legacy_opt("app")
@@ -785,6 +788,249 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         found_without_v1 = cli.find_legacy_system_paths(["app"], self.paths)
         self.assertIn(url_handler, found_without_v1)
         self.assertIn(sys_pixmap, found_without_v1)
+
+
+class TestAntigravityAppMigrationAndGuards(BaseMigrationTestCase):
+    def _seed_v010_app(self, version: str = "2.41.3") -> tuple[Path, Path, Path]:
+        ver_dir = self.paths.versions_dir("app") / version
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        (ver_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
+        old_bin = ver_dir / "antigravity"
+        old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(old_bin, 0o755)
+        cli.atomic_symlink(Path("versions") / version, self.paths.current_link("app"))
+        old_link = self.paths.bin_dir / "antigravity"
+        cli.atomic_symlink(self.paths.current_link("app") / "antigravity", old_link)
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        old_desktop = self.paths.applications_dir / "antigravity.desktop"
+        old_desktop.write_text(f"[Desktop Entry]\nExec={old_link} %F\n", encoding="utf-8")
+        stale_two = self.paths.applications_dir / "antigravity-2.desktop"
+        stale_two.write_text("[Desktop Entry]\nName=Stale\n", encoding="utf-8")
+        return old_link, old_desktop, stale_two
+
+    def test_v010_upgrade_migrates_launcher_and_desktop_and_dry_run_is_readonly(self) -> None:
+        old_link, old_desktop, stale_two = self._seed_v010_app()
+        tarball = build_hub_tarball(binary_name="antigravity-app")
+        rel_json = json.dumps({"version": "2.42.0", "execution_id": "42"}).encode()
+        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.42.0-42/linux-x64/Antigravity.tar.gz"
+        urlopen, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (rel_json, None),
+                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
+            }
+        )
+
+        dry_out = io.StringIO()
+        rc_dry = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            dry_run=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+            out=dry_out,
+        )
+        self.assertEqual(rc_dry, 0)
+        self.assertIn(f"[dry-run] Would migrate CLI launcher {old_link} -> {self.paths.bin_link('app')}.", dry_out.getvalue())
+        self.assertIn(f"[dry-run] Would remove legacy desktop entry {old_desktop}.", dry_out.getvalue())
+        self.assertIn(f"[dry-run] Would remove legacy desktop entry {stale_two}.", dry_out.getvalue())
+        self.assertTrue(old_link.is_symlink())
+        self.assertTrue(old_desktop.is_file())
+        self.assertTrue(stale_two.is_file())
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                out=out,
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(old_link.exists() or old_link.is_symlink())
+        self.assertFalse(old_desktop.exists())
+        self.assertFalse(stale_two.exists())
+        self.assertEqual(
+            self.paths.bin_link("app").resolve(),
+            (self.paths.versions_dir("app") / "2.42.0" / "antigravity-app").resolve(),
+        )
+        self.assertTrue(self.paths.desktop_path("app").is_file())
+        self.assertIn(f"Migrated CLI launcher: {old_link} -> {self.paths.bin_link('app')}.", out.getvalue())
+
+    def test_failed_upgrade_preserves_old_managed_launcher_and_desktop(self) -> None:
+        old_link, old_desktop, stale_two = self._seed_v010_app()
+        rel_json = json.dumps({"version": "2.42.0", "execution_id": "42"}).encode()
+        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.42.0-42/linux-x64/Antigravity.tar.gz"
+        bad_tar = build_hub_tarball(binary_name="missing-bin")
+        urlopen, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (rel_json, None),
+                dl_url: (bad_tar, {"Content-Length": str(len(bad_tar))}),
+            }
+        )
+        with self.assertRaises(cli.UpdaterError):
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                out=io.StringIO(),
+            )
+        self.assertTrue(old_link.is_symlink())
+        self.assertTrue(old_desktop.is_file())
+        self.assertTrue(stale_two.is_file())
+
+    def test_legacy_bin_link_guards_and_symlinked_home(self) -> None:
+        self.paths.bin_dir.mkdir(parents=True, exist_ok=True)
+        old_link = self.paths.bin_dir / "antigravity"
+        variant_root = self.paths.variant_root("app")
+        variant_root.mkdir(parents=True, exist_ok=True)
+
+        # Preserved non-managed entries
+        old_link.write_text("#!/bin/sh\necho wrapper\n", encoding="utf-8")
+        self.assertEqual(cli._find_legacy_user_bin_links("app", self.paths), [])
+        old_link.unlink()
+
+        old_link.mkdir()
+        self.assertEqual(cli._find_legacy_user_bin_links("app", self.paths), [])
+        old_link.rmdir()
+
+        prefix_collision = self.paths.app_data_root / "app-other" / "antigravity"
+        outside = self.root / "outside"
+        outside.mkdir()
+        repointed_current = variant_root / "current"
+        os.symlink(outside, repointed_current)
+        unsafe_targets = [
+            "/usr/share/antigravity/antigravity",
+            str(self.root / "other-app"),
+            str(prefix_collision),
+            str(variant_root / ".." / "other" / "antigravity"),
+            str(repointed_current / "antigravity"),
+            str(variant_root),
+        ]
+        for target in unsafe_targets:
+            with self.subTest(target=target):
+                if old_link.is_symlink():
+                    old_link.unlink()
+                os.symlink(target, old_link)
+                self.assertEqual(cli._find_legacy_user_bin_links("app", self.paths), [])
+        old_link.unlink()
+        repointed_current.unlink()
+
+        # Relative managed symlink and dangling post-prune symlink are removed
+        os.symlink(Path("..") / "share" / "antigravity-2" / "app" / "current" / "antigravity", old_link)
+        cli.atomic_symlink(Path("versions") / "2.41.3", repointed_current)
+        self.assertEqual(cli._find_legacy_user_bin_links("app", self.paths), [old_link])
+        self.assertEqual(cli._cleanup_legacy_user_bin_links("app", self.paths), [old_link])
+        self.assertFalse(old_link.is_symlink())
+
+        # Fedora Atomic /home -> /var/home style symlinked HOME
+        real_home = self.root / "var_home"
+        real_home.mkdir()
+        home_alias = self.root / "home_alias"
+        os.symlink(real_home, home_alias)
+        alias_paths = cli.Paths(
+            home=home_alias,
+            xdg_data_home=home_alias / ".local" / "share",
+            xdg_state_home=home_alias / ".local" / "state",
+            xdg_config_home=home_alias / ".config",
+        )
+        alias_paths.bin_dir.mkdir(parents=True, exist_ok=True)
+        alias_link = alias_paths.bin_dir / "antigravity"
+        os.symlink(
+            real_home / ".local" / "share" / "antigravity-2" / "app" / "current" / "antigravity",
+            alias_link,
+        )
+        self.assertEqual(cli._find_legacy_user_bin_links("app", alias_paths), [alias_link])
+
+    def test_duplicate_v1_legacy_desktop_guard_and_dir_safety(self) -> None:
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        sys_v1 = self.sys_apps / "antigravity.desktop"
+        user_legacy_copy = self.paths.applications_dir / "antigravity-legacy.desktop"
+        old_desktop = self.paths.applications_dir / "antigravity.desktop"
+
+        # Directory entries are never returned for removal
+        old_desktop.mkdir()
+        self.assertEqual(cli._find_legacy_user_desktops_to_remove("app", self.paths), [])
+        old_desktop.rmdir()
+
+        # Without system v1.x entry, keep antigravity-legacy.desktop
+        user_legacy_copy.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        self.assertNotIn(user_legacy_copy, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+
+        # System entry without marker still keeps antigravity-legacy.desktop
+        sys_v1.write_text("[Desktop Entry]\nExec=/opt/antigravity-Linux/antigravity\n", encoding="utf-8")
+        self.assertNotIn(user_legacy_copy, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+
+        # Both exist with marker -> remove duplicate user copy
+        sys_v1.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        self.assertIn(user_legacy_copy, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+
+        # User legacy copy without marker -> keep
+        user_legacy_copy.write_text("[Desktop Entry]\nExec=/custom/antigravity\n", encoding="utf-8")
+        self.assertNotIn(user_legacy_copy, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+
+        # Managed old desktop without marker is removed; v1.x old desktop with marker is kept
+        old_desktop.write_text("[Desktop Entry]\nExec=/home/user/.local/bin/antigravity\n", encoding="utf-8")
+        self.assertIn(old_desktop, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+        old_desktop.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        self.assertNotIn(old_desktop, cli._find_legacy_user_desktops_to_remove("app", self.paths))
+
+    def test_uninstall_removes_managed_legacy_and_keeps_unmanaged(self) -> None:
+        self._seed_variant("app", version="2.42.0")
+        old_link = self.paths.bin_dir / "antigravity"
+        os.symlink(self.paths.current_link("app") / "antigravity", old_link)
+        old_desktop = self.paths.applications_dir / "antigravity.desktop"
+        old_desktop.write_text("[Desktop Entry]\nExec=/home/u/.local/bin/antigravity\n", encoding="utf-8")
+        stale_two = self.paths.applications_dir / "antigravity-2.desktop"
+        stale_two.write_text("stale", encoding="utf-8")
+        sys_v1 = self.sys_apps / "antigravity.desktop"
+        sys_v1.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        dup_legacy = self.paths.applications_dir / "antigravity-legacy.desktop"
+        dup_legacy.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+
+        dry_out = io.StringIO()
+        rc_dry = cli.main(["uninstall", "--app", "--user", "--dry-run"], paths=self.paths, is_tty=False, out=dry_out)
+        self.assertEqual(rc_dry, 0)
+        for p in (self.paths.bin_link("app"), old_link, old_desktop, stale_two, dup_legacy):
+            self.assertIn(f"[dry-run] Would remove {p}.", dry_out.getvalue())
+            self.assertTrue(p.exists() or p.is_symlink())
+
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.main(["uninstall", "--app", "--user"], paths=self.paths, is_tty=False, out=io.StringIO())
+        self.assertEqual(rc, 0)
+        for p in (self.paths.bin_link("app"), old_link, self.paths.desktop_path("app"), old_desktop, stale_two, dup_legacy):
+            self.assertFalse(p.exists() or p.is_symlink())
+        self.assertTrue(sys_v1.is_file())
+
+        # Unmanaged launcher and v1.x user desktop survive uninstall
+        self._seed_variant("app", version="2.42.0")
+        os.symlink("/usr/share/antigravity/antigravity", old_link)
+        old_desktop.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n", encoding="utf-8")
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc_keep = cli.main(["uninstall", "--app", "--user"], paths=self.paths, is_tty=False, out=io.StringIO())
+        self.assertEqual(rc_keep, 0)
+        self.assertTrue(old_link.is_symlink())
+        self.assertTrue(old_desktop.is_file())
+
+    def test_find_legacy_system_paths_detects_old_names(self) -> None:
+        old_bin = self.sys_bin / "antigravity"
+        old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        old_desktop = self.sys_apps / "antigravity.desktop"
+        old_desktop.write_text("[Desktop Entry]\nExec=/opt/Antigravity-x64/antigravity\n", encoding="utf-8")
+        old_two = self.sys_apps / "antigravity-2.desktop"
+        old_two.write_text("[Desktop Entry]\nName=Antigravity 2\n", encoding="utf-8")
+
+        found = cli.find_legacy_system_paths(["app"], self.paths)
+        self.assertIn(old_bin, found)
+        self.assertIn(old_desktop, found)
+        self.assertIn(old_two, found)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ Run `antigravity-update <command> --help` for extra flags.
 ## Migrating from Legacy Installs & Antigravity 1.x
 
 - **Legacy `/opt` or RPM installs**: `antigravity-update install` detects prior `/opt` installs and `antigravity2` / `antigravity2-ide` RPM packages and walks through migrating to `~/.local`.
-- **Antigravity 1.x coexistence**: if Antigravity 1.x is installed, its launcher is kept as `<name>-legacy.desktop` so both versions remain available side by side.
+- **Antigravity 1.x coexistence**: if Antigravity 1.x is installed, `antigravity.desktop` is left in place alongside `antigravity-app.desktop` (and a duplicate `antigravity-legacy.desktop` is removed when the system entry exists). For IDE, a colliding entry is kept as `antigravity-ide-legacy.desktop`.
 
 ## Uninstall
 
